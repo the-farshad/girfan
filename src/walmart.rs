@@ -1,8 +1,8 @@
 //! Walmart order history, from the CSV files of Walmart's data export: one with a line per
 //! order, one with a line per item. The card statements already hold what each order cost, so
 //! orders are kept apart from the transactions, as the detail of what was bought, and nothing
-//! here counts as spending a second time. Addresses, delivery notes and receipt barcodes are
-//! not read.
+//! here counts as spending a second time. Names, addresses, delivery notes, tracking numbers
+//! and receipt barcodes are not read.
 
 use crate::csv::{parse_amount, parse_date};
 use crate::import::record;
@@ -171,6 +171,59 @@ pub mod tests {
         2000001,11/02/2026,Milk 1 gal,2,7.00,Delivered,https://example.com/1,3.50,,0,,Food,,No,111,Groceries\n\
         2000001,11/02/2026,Paper towels,1,12.00,Delivered,https://example.com/2,12.00,14.00,2.00,,Household,,Yes,222,Household\n\
         2000001,11/02/2026,Batteries,1,9.00,Canceled,https://example.com/3,9.00,,0,,Electronics,,Yes,333,Household\n";
+
+    #[test]
+    fn the_newer_orders_file() {
+        let t = TempDir::new();
+        let ctx = t.ctx("correct horse battery staple");
+        let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
+        let orders = "Order Number,Order Date,Items,Address Recipient,Shipping Address,Delivery Instructions,\
+            Payment Method,Payment Messages,Payment Split,Subtotal (Before Savings),Savings,Promo Code Amount,Subtotal,\
+            Delivery Charges,3 Hours or Less Fee,Returned 3 Hours or Less Fee,Bag Fee,Tax,Tip,Refund,Donations,\
+            Other Adjustments,Order Total,Seller(s),Fulfillment,Delivered Date,Tracking Numbers,Receipt Barcode URL,\
+            Order Type,Order Status,Late Delivery,Store,Return Window,Items Not Fulfilled\n\
+            3000001,\"Dec 06, 2026\",4,SOMEONE,1 MAIN ST,LEAVE AT DOOR,Card ending in 0000,,Card ending in 0000: $21.50,\
+            0,0,,21.50,0,,0,0,0,,,,,21.50,,IN_STORE,,TRACK000,https://example.com/barcode,IN_STORE,In store,,Store 0,,\n";
+        match statement(
+            &mut db,
+            "orders.csv",
+            orders.as_bytes(),
+            &Target::Auto,
+            None,
+        )
+        .unwrap()
+        {
+            Outcome::Done(m) => assert_eq!(m, "Walmart: 1 new of 1 orders in orders.csv"),
+            Outcome::Setup => panic!("Walmart files need no setup"),
+        }
+        let (date, total, store): (String, f64, String) = db
+            .conn
+            .query_row("SELECT date, total, store FROM orders", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(
+            (date.as_str(), total, store.as_str()),
+            ("2026-12-06", 21.5, "Store 0")
+        );
+        let kept: String = db
+            .conn
+            .query_row("SELECT * FROM orders", [], |r| {
+                (0..14)
+                    .map(|i| {
+                        r.get::<_, Option<rusqlite::types::Value>>(i)
+                            .map(|v| format!("{v:?}"))
+                    })
+                    .collect()
+            })
+            .unwrap();
+        assert!(
+            !kept.contains("MAIN ST")
+                && !kept.contains("SOMEONE")
+                && !kept.contains("TRACK")
+                && !kept.contains("barcode")
+        );
+    }
 
     #[test]
     fn orders_and_items_are_kept_apart_and_updated() {

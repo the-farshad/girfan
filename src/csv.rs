@@ -136,18 +136,35 @@ impl Layout {
     }
 }
 
-/// The layout of a header girfan knows already, the export of a large card issuer: no setup
-/// page for it. Money going out is positive in each.
-pub fn known(header: &[String]) -> Option<Layout> {
-    const KNOWN: &[&str] = &[
-        "date,description,card member,account #,amount,extended details,appears on your statement as,\
-         address,city/state,zip code,country,reference,category",
-        "transaction date,clearing date,description,merchant,category,type,amount (usd),purchased by",
-        "trans. date,post date,description,amount,category",
-    ];
+/// The exports of large card issuers that girfan knows by their columns (lowercase, joined
+/// with commas): the card each comes from, and the words an account named after it has.
+/// Money going out is positive in each.
+#[rustfmt::skip]
+const KNOWN: &[(&str, &str, &[&str])] = &[
+    ("date,description,card member,account #,amount,extended details,appears on your statement as,\
+      address,city/state,zip code,country,reference,category", "Amex", &["amex", "american express"]),
+    ("transaction date,clearing date,description,merchant,category,type,amount (usd),purchased by",
+     "Apple Card", &["apple"]),
+    ("trans. date,post date,description,amount,category", "Discover", &["discover"]),
+];
+
+fn known_export(
+    header: &[String],
+) -> Option<&'static (&'static str, &'static str, &'static [&'static str])> {
     let names: Vec<String> = header.iter().map(|h| h.trim().to_lowercase()).collect();
-    Some(Layout::guess(header))
-        .filter(|l| KNOWN.contains(&names.join(",").as_str()) && l.complete())
+    let joined = names.join(",");
+    KNOWN.iter().find(|k| k.0 == joined)
+}
+
+/// The layout of a header girfan knows already: no setup page for it.
+pub fn known(header: &[String]) -> Option<Layout> {
+    known_export(header)?;
+    Some(Layout::guess(header)).filter(Layout::complete)
+}
+
+/// The card a known export comes from, and the words an account named after it has.
+pub fn source(header: &[String]) -> Option<(&'static str, &'static [&'static str])> {
+    known_export(header).map(|k| (k.1, k.2))
 }
 
 /// The header line: the first of the first 20 rows that names a date and an amount column, or
@@ -168,8 +185,16 @@ pub fn key(header: &[String]) -> String {
     format!("csv_layout:{}", digest(&names.join("\u{1f}"), 16))
 }
 
-/// 2026-11-02 from 11/02/2026, 11/2/26, 2026-11-02 or 2026-11-02 00:00:00 (US order).
+/// 2026-11-02 from 11/02/2026, 11/2/26, 2026-11-02, 2026-11-02 00:00:00 (US order), Nov 02, 2026
+/// or November 2 2026.
 pub fn parse_date(s: &str) -> Option<String> {
+    let s = s.trim();
+    if let Some(d) = ["%B %d, %Y", "%B %d %Y"]
+        .iter()
+        .find_map(|f| NaiveDate::parse_from_str(s, f).ok())
+    {
+        return Some(d.to_string());
+    }
     let s = s.split_whitespace().next()?;
     let p: Vec<&str> = s.split(['/', '-', '.']).collect();
     let n: Vec<u32> = p.iter().map(|x| x.parse().ok()).collect::<Option<_>>()?;
@@ -281,6 +306,8 @@ mod tests {
             Some("2026-11-02")
         );
         assert_eq!(parse_date("13/02/2026"), None);
+        assert_eq!(parse_date("Dec 06, 2026").as_deref(), Some("2026-12-06"));
+        assert_eq!(parse_date("December 6 2026").as_deref(), Some("2026-12-06"));
         assert_eq!(parse_date("Total"), None);
         assert_eq!(parse_amount("$1,234.50"), Some(1234.5));
         assert_eq!(parse_amount("-$12.50"), Some(-12.5));

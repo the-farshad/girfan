@@ -163,6 +163,62 @@ fn account_named(c: &Connection, name: &str) -> Option<String> {
     .ok()
 }
 
+/// Lowercase words one space apart, with a space at each end, for finding a name in a text.
+fn words(text: &str) -> String {
+    let w: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    format!(" {} ", w.join(" "))
+}
+
+/// (id, words of the name) of every account.
+fn account_words(c: &Connection) -> Vec<(String, String)> {
+    let Ok(mut st) = c.prepare("SELECT account_id, COALESCE(name, '') FROM accounts") else {
+        return vec![];
+    };
+    st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map(|rows| {
+            rows.filter_map(Result::ok)
+                .map(|(id, name)| (id, words(&name)))
+                .filter(|(_, w)| !w.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The account whose whole name is in CLUES (the file's name and the lines above its columns,
+/// such as "Checking Transactions Jan 01 - Dec 06"); the longest name when several are.
+fn named_in(c: &Connection, clues: &str) -> Option<String> {
+    let clues = words(clues);
+    let mut found: Vec<(String, String)> = account_words(c)
+        .into_iter()
+        .filter(|(_, w)| clues.contains(w.as_str()))
+        .collect();
+    found.sort_by_key(|(_, w)| std::cmp::Reverse(w.len()));
+    match found.as_slice() {
+        [one] => Some(one.0.clone()),
+        [a, b, ..] if a.1.len() > b.1.len() => Some(a.0.clone()),
+        _ => None,
+    }
+}
+
+/// For a card's known export: the one account named after the card, or a new card account
+/// with its name when there is none. None when several accounts are named after it.
+fn of_card(c: &Connection, header: &[String]) -> Option<(String, Option<(String, bool)>)> {
+    let (card, names) = csv::source(header)?;
+    let found: Vec<(String, String)> = account_words(c)
+        .into_iter()
+        .filter(|(_, w)| names.iter().any(|n| w.contains(&words(n))))
+        .collect();
+    match found.as_slice() {
+        [one] => Some((one.0.clone(), None)),
+        [] => Some((account_id(card), Some((card.to_string(), true)))),
+        _ => None,
+    }
+}
+
 /// Imports one statement file. LAYOUT, given on the Import page, is used for a CSV file instead
 /// of the kept one, and kept once the file is in.
 pub fn statement(
@@ -215,9 +271,19 @@ pub fn statement(
             .flatten()
             .is_some()
     };
+    // with no account chosen: one the file names, else the one these columns went to last
+    // time, else the card a known export comes from
+    let clues = std::iter::once(file.to_string())
+        .chain(rows[..h].iter().map(|r| r.join(" ")))
+        .collect::<Vec<_>>()
+        .join(" ");
     let (account, new) = match target {
-        Target::Auto => match layout.account.clone().filter(known) {
-            Some(a) => (a, None),
+        Target::Auto => match named_in(&db.conn, &clues)
+            .or_else(|| layout.account.clone().filter(known))
+            .map(|a| (a, None))
+            .or_else(|| of_card(&db.conn, &rows[h]))
+        {
+            Some(found) => found,
             None => return Ok(Outcome::Setup),
         },
         Target::Account(id) => (id.clone(), None),
@@ -227,7 +293,7 @@ pub fn statement(
             })?,
             None,
         ),
-        Target::New { name, card } => (account_id(name), Some((name.trim(), *card))),
+        Target::New { name, card } => (account_id(name), Some((name.trim().to_string(), *card))),
     };
     let txns = csv::read(&rows[h + 1..], &layout);
     if txns.is_empty() {
@@ -464,7 +530,8 @@ pub fn inbox(ctx: &Ctx, db: &mut Database) -> Vec<String> {
                 out.push(m);
             }
             Ok(Outcome::Setup) => out.push(format!(
-                "inbox: {file}: new CSV columns; add one such file on the Import page of girfan web, and the inbox reads the rest"
+                "inbox: {file}: girfan cannot tell its columns or its account; add it on the Import page of girfan \
+                 web, or put it in the folder of its account"
             )),
             Err(e) => out.push(e),
         }
@@ -568,6 +635,59 @@ mod tests {
         assert_eq!(
             inbox(&ctx, &mut db),
             vec!["Card A: 1 new of 1 transactions in x.csv"]
+        );
+    }
+
+    #[test]
+    fn accounts_are_found_from_the_file() {
+        let t = TempDir::new();
+        let ctx = t.ctx("correct horse battery staple");
+        let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
+        let file = t.0.join("accounts.csv");
+        fs::write(
+            &file,
+            "account,kind\nAmex,card\nAmex Business,card\nTravel Checking,bank\nChecking,bank\n",
+        )
+        .unwrap();
+        accounts_file(&ctx, &mut db, &file);
+        let run = |db: &mut Database, file: &str, text: &str| match statement(
+            db,
+            file,
+            text.as_bytes(),
+            &Target::Auto,
+            None,
+        )
+        .unwrap()
+        {
+            Outcome::Done(m) => m,
+            Outcome::Setup => "asks".into(),
+        };
+
+        // a card's known export, and no account named after the card: a new account for it
+        let apple = "Transaction Date,Clearing Date,Description,Merchant,Category,Type,Amount (USD),Purchased By\n\
+                     11/02/2026,11/03/2026,COFFEE 12,Coffee Place,Restaurants,Purchase,4.50,Someone\n";
+        assert_eq!(
+            run(&mut db, "export.csv", apple),
+            "Apple Card: 1 new of 1 transactions in export.csv"
+        );
+
+        // two accounts named after the card: girfan asks, unless the file's name names one
+        let amex = "Date,Description,Card Member,Account #,Amount,Extended Details,Appears On Your Statement As,\
+                    Address,City/State,Zip Code,Country,Reference,Category\n\
+                    11/05/2026,MOBILE PAYMENT - THANK YOU,A MEMBER,-11111,-50.00,,,,,,,'000000000009',\n";
+        assert_eq!(run(&mut db, "activity.csv", amex), "asks");
+        assert_eq!(
+            run(&mut db, "Amex Business activity.csv", amex),
+            "Amex Business: 1 new of 1 transactions in Amex Business activity.csv"
+        );
+
+        // a title above the columns names the account; of two names in it, the longer
+        let titled = "Travel Checking Transactions Jan 01 2026 - Dec 06 2026\n\
+                      Trans. Date,Post Date,Description,Amount,Category\n\
+                      11/04/2026,11/04/2026,CORNER MARKET,25.00,Groceries\n";
+        assert_eq!(
+            run(&mut db, "download.csv", titled),
+            "Travel Checking: 1 new of 1 transactions in download.csv"
         );
     }
 

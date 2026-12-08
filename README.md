@@ -82,17 +82,24 @@ bank offers them: they name the account and give each transaction an id, so file
 overlap add nothing twice. CSV files carry no ids; girfan tells their transactions apart by
 date, amount and description.
 
-- **Import page:** `girfan web`, then Import. Choose files and, for CSV, the account. The
-  first CSV file with new columns shows its first lines and asks which column is the date,
-  description, amount, and so on; later files with the same columns are read directly.
-- **Inbox:** put files in `~/.local/share/girfan/inbox/`, CSV files in a folder named after
-  their account (`inbox/Checking/`). girfan reads them whenever it starts, then deletes them;
-  files it cannot read stay, with a message.
-- **Command:** `girfan import FILE...`, with `--name ACCOUNT` for a CSV file.
+- **Import page:** `girfan web`, then Import, and choose files. The first CSV file with new
+  columns shows its first lines and asks which column is the date, description, amount, and
+  so on; later files with the same columns are read directly.
+- **Inbox:** put files in `~/.local/share/girfan/inbox/`. girfan reads them whenever it
+  starts, then deletes them; files it cannot read stay, with a message. A CSV file whose
+  account girfan cannot tell goes in a folder named after its account (`inbox/Checking/`).
+- **Command:** `girfan import FILE...`, with `--name ACCOUNT` to choose a CSV file's account.
+
+girfan finds the account of each CSV file by itself, in this order: an account whose whole
+name is in the file's name or in a title line above its columns (such as "Checking
+Transactions Jan 01 - Dec 06"); the account that files with the same columns went to last
+time; and, for the card exports girfan knows by their columns, the account named after that
+card, or a new account for it. When none of these tells, the Import page asks. Choosing an
+account on the Import page sends the files there instead.
 - **Walmart:** the order and item CSV files of Walmart's data export are known by their
   columns. The Walmart page shows what you bought, by category and item; it adds nothing to
-  your spending, since your card statements already hold those charges. Addresses, delivery
-  notes and receipt barcodes are not read.
+  your spending, since your card statements already hold those charges. Names, addresses,
+  delivery notes, tracking numbers and receipt barcodes are not read.
 
 Uploaded files are held in memory only until they are read. The Import page lists every file
 imported, with its account, period and number of new transactions.

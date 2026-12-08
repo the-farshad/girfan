@@ -702,7 +702,7 @@ fn multipart(ctype: &str, body: &[u8]) -> Vec<(String, Option<String>, Vec<u8>)>
 fn account_choice(c: &Connection, chosen: &Target) -> rusqlite::Result<String> {
     let sel = |on: bool| if on { " selected" } else { "" };
     let mut options = format!(
-        "<option value=''{}>The one the file names, or the one used last time</option>",
+        "<option value=''{}>Found from each file</option>",
         sel(matches!(chosen, Target::Auto))
     );
     for (id, name) in account_list(c)? {
@@ -761,11 +761,12 @@ pub fn import_page(
     b += &format!(
         "<section class=panel><form method=post action='/import' enctype='multipart/form-data'><div class=row>\
          <label>Files<input type=file name=files multiple required accept='.csv,.ofx,.qfx,.qbo'></label>{}</div>\
-         <p class=mut>OFX, QFX and QBO files name their account, and Walmart's files need none. A CSV file goes to \
-         the account chosen here; the first file from a bank asks which column is which.</p>\
+         <p class=mut>girfan finds each file's account: an account whose name is in the file's name or title, \
+         the account the same columns went to last time, or the card of an export it knows. OFX, QFX and QBO files \
+         name their account, and Walmart's files need none. When it cannot tell, it asks.</p>\
          <div class=actions><button>Import files</button></div></form></section>\
          <section><h2>Inbox folder</h2><p class=mut>Files put in <code>{}</code> are read each time girfan starts, \
-         then deleted. Put CSV files in a folder named after their account.</p></section>",
+         then deleted. A CSV file whose account girfan cannot tell goes in a folder named after its account.</p></section>",
         account_choice(c, &Target::Auto)?,
         esc(&inbox.display().to_string())
     );
