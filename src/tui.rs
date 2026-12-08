@@ -109,20 +109,7 @@ pub fn dashboard(
     w: usize,
 ) -> rusqlite::Result<String> {
     let mut lines = vec![];
-    let (last, banks) = rp::last_sync(c)?;
-    lines.push(format!(
-        "{}girfan{}  {}{today} · {banks} linked bank{}{}{}",
-        st.b,
-        st.r,
-        st.dim,
-        if banks == 1 { "" } else { "s" },
-        last.map(|l| format!(
-            " · synced {}",
-            l.replace('T', " ").chars().take(16).collect::<String>()
-        ))
-        .unwrap_or_default(),
-        st.r
-    ));
+    lines.push(format!("{}girfan{}  {}{today}{}", st.b, st.r, st.dim, st.r));
 
     let alerts = rp::alerts(c, today)?;
     if !alerts.is_empty() {
@@ -140,7 +127,7 @@ pub fn dashboard(
     lines.push(title(st, "balances", w));
     if accounts.is_empty() {
         lines.push(format!(
-            "{}(no accounts yet: run girfan link, or girfan import FILE.ofx){}",
+            "{}(no accounts yet: run girfan import FILE){}",
             st.dim, st.r
         ));
     }
@@ -268,12 +255,12 @@ mod tests {
     use super::*;
     use crate::report::tests::{fill, today};
     use crate::store::tests::TempDir;
-    use crate::store::{Database, Env, Secrets};
+    use crate::store::{Database, Secrets};
 
     #[test]
     fn dashboard_shows_the_figures() {
         let t = TempDir::new();
-        let ctx = t.ctx(Env::Production, "correct horse battery staple");
+        let ctx = t.ctx("correct horse battery staple");
         let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
         fill(&mut db);
         let text = dashboard(&db.conn, today(), &Style::new(false), 100).unwrap();

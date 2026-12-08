@@ -8,6 +8,8 @@
 #
 # Settings, in the environment or a .env file next to this one:
 #   GIRFAN_DATA   folder for the encrypted data and the inbox (default ./data)
+#   GIRFAN_CONFIG folder with your accounts.csv, read-only (default ./config)
+#   GIRFAN_CONFIG_GIT   a git repository start.sh clones into GIRFAN_CONFIG and pulls
 #   GIRFAN_PORT   port of the page on this computer's 127.0.0.1 (default 8080)
 #   GIRFAN_UID, GIRFAN_GID   your user and group ids, from `id -u` and `id -g` (default 1000)
 
@@ -18,11 +20,13 @@ services:
     user: "${GIRFAN_UID:-1000}:${GIRFAN_GID:-1000}"
     environment:
       GIRFAN_LISTEN: "0.0.0.0:${GIRFAN_PORT:-8080}"
+      GIRFAN_ACCOUNTS: /config/accounts.csv
     ports:
       # this computer only; the page refuses any address but 127.0.0.1
       - "127.0.0.1:${GIRFAN_PORT:-8080}:${GIRFAN_PORT:-8080}"
     volumes:
       - "${GIRFAN_DATA:-./data}:/data"
+      - "${GIRFAN_CONFIG:-./config}:/config:ro"
     restart: unless-stopped
     stdin_open: true
     tty: true

@@ -81,6 +81,11 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// The local time now, as it is stored: "2026-11-13T09:30:00".
+pub fn now() -> String {
+    chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
 /// Equality that takes as long whatever the inputs (for the web page's access code).
 pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len()

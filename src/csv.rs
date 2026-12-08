@@ -136,6 +136,20 @@ impl Layout {
     }
 }
 
+/// The layout of a header girfan knows already, the export of a large card issuer: no setup
+/// page for it. Money going out is positive in each.
+pub fn known(header: &[String]) -> Option<Layout> {
+    const KNOWN: &[&str] = &[
+        "date,description,card member,account #,amount,extended details,appears on your statement as,\
+         address,city/state,zip code,country,reference,category",
+        "transaction date,clearing date,description,merchant,category,type,amount (usd),purchased by",
+        "trans. date,post date,description,amount,category",
+    ];
+    let names: Vec<String> = header.iter().map(|h| h.trim().to_lowercase()).collect();
+    Some(Layout::guess(header))
+        .filter(|l| KNOWN.contains(&names.join(",").as_str()) && l.complete())
+}
+
 /// The header line: the first of the first 20 rows that names a date and an amount column, or
 /// else the first row with three or more cells (its columns are then chosen by hand).
 pub fn header(rows: &[Vec<String>]) -> Option<usize> {
@@ -201,7 +215,7 @@ pub struct Row {
     pub description: String,
     pub merchant: Option<String>,
     pub category: Option<String>,
-    /// As Plaid gives it: positive for money going out.
+    /// As stored: positive for money going out.
     pub amount: f64,
     pub balance: Option<f64>,
     pub kind: Option<String>,

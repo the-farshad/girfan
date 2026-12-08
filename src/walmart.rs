@@ -156,8 +156,8 @@ pub fn import(
 pub mod tests {
     use super::*;
     use crate::import::{Outcome, Target, statement};
+    use crate::store::Secrets;
     use crate::store::tests::TempDir;
-    use crate::store::{Env, Secrets};
 
     pub const ORDERS: &str = "Order Number,Order Date,Order Type,Data,Items,Subtotal (Before Savings),Savings,Promo Code Amount,\
         Subtotal,Delivery Charges,3 Hours or Less Fee,Returned 3 Hours or Less Fee,Bag Fee,Tax,Tip,Refund,Donations,\
@@ -175,7 +175,7 @@ pub mod tests {
     #[test]
     fn orders_and_items_are_kept_apart_and_updated() {
         let t = TempDir::new();
-        let ctx = t.ctx(Env::Production, "correct horse battery staple");
+        let ctx = t.ctx("correct horse battery staple");
         let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
         let run = |db: &mut Database, file: &str, text: &str| match statement(
             db,

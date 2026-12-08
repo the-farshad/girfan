@@ -1,30 +1,29 @@
 # girfan
 
-Your bank accounts, credit cards and spending in one place, on your own computer. Bank data
-comes through [Plaid](https://plaid.com); everything girfan keeps is encrypted on disk. It has a
-dashboard in the terminal and the same dashboard as a local web page.
+Your bank accounts, credit cards and spending in one place, on your own computer. girfan reads
+the statement files your banks and cards let you download; everything it keeps is encrypted on
+disk. It has a dashboard in the terminal and the same dashboard as a local web page.
 
 *Girfan* (گیرفان) is Kurdish for "pocket".
 
 ## What it shows
 
-- Balances of every account, and your net worth
-- Credit cards: balance, limit used, statement, minimum payment, due date
-- Spending per month, and this month by category
-- Transactions across all banks, with search
-- Alerts: card payments due soon or overdue, cards near their limit, large charges, banks
-  that need you to log in again or have not synced lately
+- Spending per month, this month by category, and income
+- Recurring charges: subscriptions and bills, what they cost a month and a year, when each
+  comes next, and which have stopped
+- Transactions across all accounts, by month, with search
+- Walmart orders by category and item
+- Balances and net worth, where the statement files give balances (OFX, QFX and QBO do)
+- Alerts: large charges, and subscriptions whose price went up
 
 ## Security
 
-- Read-only: girfan asks Plaid only for transactions and, where offered, card details. It
-  never asks for full account numbers and cannot move money.
-- Your bank login happens on your bank's page or in Plaid's window; girfan never sees it.
-- The database is opened in memory only and saved encrypted (AES-256-GCM). Plaid keys, bank
-  tokens and the database key are in a file encrypted with your passphrase (scrypt). Files
-  are readable by you only.
+- girfan does not connect to the internet: it reads only the statement files you give it,
+  and never needs your bank login.
+- The database is opened in memory only and saved encrypted (AES-256-GCM). Its key is in a
+  file encrypted with your passphrase (scrypt). Files are readable by you only.
 - The web page listens on 127.0.0.1 only, while it runs, and needs a one-time address. It
-  loads nothing from outside, except Plaid's script on the page that links a bank.
+  loads nothing from outside.
 
 ## Install
 
@@ -50,32 +49,34 @@ commands work too, such as `docker compose run --rm girfan dash`, and
 `docker compose run --rm test` runs the tests. `GIRFAN_DATA` and `GIRFAN_PORT` change the
 folder and the port.
 
-## Use
+**Your accounts.** A file `accounts.csv` sets up your accounts before any statement arrives,
+each with its inbox folder and ready to choose on the Import page:
 
-Create a free account at [dashboard.plaid.com](https://dashboard.plaid.com). Its Trial plan
-allows 10 linked banks, and a removed bank does not give its slot back, so try everything in
-Sandbox (fake data) first.
-
-```sh
-girfan --sandbox keys          # client_id and Sandbox secret, from the Plaid dashboard
-girfan --sandbox link --test   # link Plaid's test bank
-girfan --sandbox               # the dashboard
-girfan --sandbox web           # the dashboard in your browser
-girfan serve                   # the dashboard kept running, unlocked on the page
-
-girfan keys                    # client_id and Production secret
-girfan search chase            # is a bank supported? (uses none of your links)
-girfan link                    # link a bank in your browser
-girfan sync                    # fetch new data
-girfan                         # the dashboard
+```
+account,kind
+Checking,bank
+Travel Card,card
 ```
 
-Other commands: `tx` (search transactions), `import` (statement files), `banks`, `unlink`, and
-`set big-charge` / `set due-days` for the alerts. Run `girfan help` for details.
+Put it in `./config/`, or keep it in a private git repository and name that repository in
+`.env` (`GIRFAN_CONFIG_GIT=https://github.com/you/your-repo.git`): `start.sh` then clones it,
+and pulls it each time. Outside Docker, `GIRFAN_ACCOUNTS` names the file.
+
+## Use
+
+```sh
+girfan import FILE...          # read statement files
+girfan                         # the dashboard in the terminal
+girfan web                     # the dashboard in your browser
+girfan serve                   # the dashboard kept running, unlocked on the page
+```
+
+Other commands: `tx` (search transactions), `banks` (your accounts), and `set big-charge` /
+`set due-days` for the alerts. Run `girfan help` for details.
 
 ## Statement files
 
-Without Plaid, girfan reads the statement files banks let you download: OFX, QFX and QBO
+girfan reads the statement files banks let you download: OFX, QFX and QBO
 (such as Apple Card's export from the Wallet app) and CSV. Prefer OFX, QFX or QBO where your
 bank offers them: they name the account and give each transaction an id, so files that
 overlap add nothing twice. CSV files carry no ids; girfan tells their transactions apart by
@@ -96,7 +97,24 @@ date, amount and description.
 Uploaded files are held in memory only until they are read. The Import page lists every file
 imported, with its account, period and number of new transactions.
 
-Data is kept in `~/.local/share/girfan/` (or `$XDG_DATA_HOME/girfan/`). For unattended syncs,
+## Recurring charges
+
+The Recurring page lists the charges that come back on a schedule: weekly, every two weeks,
+monthly, every three or six months, or yearly. girfan groups charges by payee (the words of
+the description, without the phone, store and reference numbers that change), and keeps a
+group when most of its charges are the usual time apart: three charges or more, or two for a
+yearly or half-yearly one. Weekly and two-weekly charges must also cost about the same each
+time, so groceries are not taken for a subscription. A payee that bills several plans, such
+as an app store, is split by amount.
+
+For each one the page shows the next date, the amount (an average for bills that vary), and
+the cost in a year. A charge missing from the newer statements of its account is listed as no
+longer charged. The overview shows what comes up in the next 30 days; a bill of about its usual
+amount is not reported as a large charge, and a subscription whose price went up is.
+
+## Data
+
+Data is kept in `~/.local/share/girfan/` (or `$XDG_DATA_HOME/girfan/`). For unattended imports,
 `GIRFAN_PASSPHRASE_FILE` names a file holding the passphrase; anyone who can read that file
 can unlock your secrets.
 
@@ -106,7 +124,7 @@ can unlock your secrets.
 cargo test
 ```
 
-The tests need no network and no Plaid keys.
+The tests need no network.
 
 ## License
 

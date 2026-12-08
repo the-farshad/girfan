@@ -1,23 +1,18 @@
 //! Where girfan keeps its data, all of it encrypted.
 //!
-//! The secrets (the Plaid keys, each bank's access token, and the database key) are one JSON
-//! object per environment, in a file encrypted with a key derived from your passphrase
-//! (scrypt, then AES-256-GCM). The database is SQLite, opened in memory only and saved
+//! The secrets (the database key) are a JSON object in a file encrypted with a key derived
+//! from your passphrase (scrypt, then AES-256-GCM). The database is SQLite, opened in memory only and saved
 //! encrypted with AES-256-GCM.
 
 use crate::util::{hex, random, seal, unhex, unseal, write_private};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
 pub const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS items (
-  item_id TEXT PRIMARY KEY, institution_id TEXT, institution TEXT, cursor TEXT,
-  added TEXT, synced TEXT, error TEXT);
 CREATE TABLE IF NOT EXISTS accounts (
   account_id TEXT PRIMARY KEY, item_id TEXT, institution TEXT, name TEXT, mask TEXT,
   type TEXT, subtype TEXT, current REAL, available REAL, credit_limit REAL, currency TEXT,
@@ -42,32 +37,6 @@ CREATE TABLE IF NOT EXISTS order_items (
 CREATE INDEX IF NOT EXISTS transactions_date ON transactions (date);
 ";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Env {
-    Sandbox,
-    Production,
-}
-
-impl Env {
-    pub fn host(self) -> &'static str {
-        match self {
-            Env::Sandbox => "https://sandbox.plaid.com",
-            Env::Production => "https://production.plaid.com",
-        }
-    }
-    /// "--sandbox " for messages that show a command.
-    pub fn flag(self) -> &'static str {
-        if self == Env::Sandbox {
-            "--sandbox "
-        } else {
-            ""
-        }
-    }
-    fn suffix(self) -> &'static str {
-        if self == Env::Sandbox { "-sandbox" } else { "" }
-    }
-}
-
 /// Where the passphrase comes from.
 pub enum Pass {
     Ask,
@@ -75,16 +44,15 @@ pub enum Pass {
     Given(String),
 }
 
-/// The environment, the data folder, and the passphrase source of one run.
+/// The data folder and the passphrase source of one run.
 pub struct Ctx {
-    pub env: Env,
     pub dir: PathBuf,
     pub pass: Pass,
 }
 
 impl Ctx {
     /// From $XDG_DATA_HOME (or ~/.local/share) and $GIRFAN_PASSPHRASE_FILE.
-    pub fn from_env(env: Env) -> Self {
+    pub fn from_env() -> Self {
         let base = std::env::var_os("XDG_DATA_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -96,7 +64,6 @@ impl Ctx {
             None => Pass::Ask,
         };
         Ctx {
-            env,
             dir: base.join("girfan"),
             pass,
         }
@@ -115,7 +82,7 @@ impl Ctx {
     }
 
     fn new_passphrase(&self) -> Result<String, String> {
-        let min = if self.env == Env::Sandbox { 0 } else { 12 };
+        let min = 12;
         if !matches!(self.pass, Pass::Ask) {
             let pw = self.ask("")?;
             return if pw.chars().count() >= min {
@@ -127,13 +94,10 @@ impl Ctx {
         eprintln!(
             "girfan: your secrets go in an encrypted file, unlocked with a passphrase you choose now."
         );
-        if self.env == Env::Sandbox {
-            eprintln!("Sandbox data is fake: you may press Enter for no passphrase.");
-        }
         loop {
             let pw = self.ask("new passphrase: ")?;
             if pw.chars().count() < min {
-                eprintln!("use at least {min} characters for real data");
+                eprintln!("use at least {min} characters");
             } else if self.ask("the same again: ")? == pw {
                 return Ok(pw);
             } else {
@@ -143,18 +107,8 @@ impl Ctx {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Keys {
-    pub client_id: String,
-    pub secret: String,
-}
-
 #[derive(Serialize, Deserialize, Default)]
 pub struct SecretData {
-    #[serde(default)]
-    pub keys: Option<Keys>,
-    #[serde(default)]
-    pub tokens: BTreeMap<String, String>,
     #[serde(default)]
     pub db_key: Option<String>,
 }
@@ -178,7 +132,7 @@ pub struct Secrets {
 
 impl Secrets {
     pub fn load(ctx: &Ctx) -> Result<Self, String> {
-        let path = ctx.dir.join(format!("secrets{}.enc", ctx.env.suffix()));
+        let path = ctx.dir.join("secrets.enc");
         if !path.exists() {
             return Ok(Secrets {
                 path,
@@ -193,17 +147,9 @@ impl Secrets {
         }
         let salt: [u8; 16] = blob[8..24].try_into().expect("16 bytes");
         // three tries when typed in a terminal; a given passphrase is right or not
-        let mut tries: Vec<Option<String>> =
-            vec![None; if matches!(ctx.pass, Pass::Ask) { 3 } else { 1 }];
-        if ctx.env == Env::Sandbox {
-            tries.insert(0, Some(String::new())); // Sandbox may have no passphrase
-        }
-        for t in tries {
-            let asked = t.is_none();
-            let pw = match t {
-                Some(p) => p,
-                None => ctx.ask("girfan passphrase: ")?,
-            };
+        let asked = matches!(ctx.pass, Pass::Ask);
+        for _ in 0..if asked { 3 } else { 1 } {
+            let pw = ctx.ask("girfan passphrase: ")?;
             let key = kdf(&salt, &pw);
             if let Some(plain) = unseal(&key, SECRETS_MAGIC, &blob[24..]) {
                 let data =
@@ -222,15 +168,9 @@ impl Secrets {
         Err("could not unlock the secrets".into())
     }
 
-    /// There are secrets for this environment already (a passphrase has been chosen).
+    /// There are secrets already (a passphrase has been chosen).
     pub fn exists(ctx: &Ctx) -> bool {
-        ctx.dir
-            .join(format!("secrets{}.enc", ctx.env.suffix()))
-            .exists()
-    }
-
-    pub fn where_(&self) -> String {
-        format!("{} (encrypted with your passphrase)", self.path.display())
+        ctx.dir.join("secrets.enc").exists()
     }
 
     pub fn save(&mut self, ctx: &Ctx) -> Result<(), String> {
@@ -255,7 +195,7 @@ impl Secrets {
     }
 }
 
-/// The data of one environment: SQLite in memory, saved encrypted. Changes go through
+/// The data: SQLite in memory, saved encrypted. Changes go through
 /// write(), which holds a lock and starts from the latest saved copy, so two girfan commands
 /// (say, the web page and a sync) do not overwrite each other's work.
 pub struct Database {
@@ -271,7 +211,7 @@ fn sql(e: rusqlite::Error) -> String {
 
 impl Database {
     pub fn open(ctx: &Ctx, secrets: &mut Secrets) -> Result<Self, String> {
-        let path = ctx.dir.join(format!("girfan{}.db.enc", ctx.env.suffix()));
+        let path = ctx.dir.join("girfan.db.enc");
         let stored = secrets
             .data
             .db_key
@@ -383,9 +323,8 @@ pub mod tests {
             fs::create_dir_all(&p).unwrap();
             TempDir(p)
         }
-        pub fn ctx(&self, env: Env, pass: &str) -> Ctx {
+        pub fn ctx(&self, pass: &str) -> Ctx {
             Ctx {
-                env,
                 dir: self.0.join("girfan"),
                 pass: Pass::Given(pass.into()),
             }
@@ -403,12 +342,9 @@ pub mod tests {
     fn secrets_are_encrypted_and_private() {
         use std::os::unix::fs::PermissionsExt;
         let t = TempDir::new();
-        let ctx = t.ctx(Env::Production, PW);
+        let ctx = t.ctx(PW);
         let mut s = Secrets::load(&ctx).unwrap();
-        s.data.keys = Some(Keys {
-            client_id: "id-marker".into(),
-            secret: "secret-marker".into(),
-        });
+        s.data.db_key = Some("key-marker".into());
         s.save(&ctx).unwrap();
         let raw = fs::read(&s.path).unwrap();
         assert!(!raw.windows(6).any(|w| w == b"marker"));
@@ -421,48 +357,31 @@ pub mod tests {
             0o700
         );
         assert_eq!(
-            Secrets::load(&ctx).unwrap().data.keys.unwrap().secret,
-            "secret-marker"
+            Secrets::load(&ctx).unwrap().data.db_key.as_deref(),
+            Some("key-marker")
         );
     }
 
     #[test]
     fn wrong_or_short_passphrases_are_refused() {
         let t = TempDir::new();
-        let ctx = t.ctx(Env::Production, PW);
+        let ctx = t.ctx(PW);
         let mut s = Secrets::load(&ctx).unwrap();
         s.save(&ctx).unwrap();
-        assert!(Secrets::load(&t.ctx(Env::Production, "not the right one")).is_err());
+        assert!(Secrets::load(&t.ctx("not the right one")).is_err());
         let short = TempDir::new();
         assert!(
-            Secrets::load(&short.ctx(Env::Production, "short"))
+            Secrets::load(&short.ctx("short"))
                 .unwrap()
-                .save(&short.ctx(Env::Production, "short"))
+                .save(&short.ctx("short"))
                 .is_err()
-        );
-    }
-
-    #[test]
-    fn sandbox_may_have_no_passphrase() {
-        let t = TempDir::new();
-        let mut s = Secrets::load(&t.ctx(Env::Sandbox, "")).unwrap();
-        s.data.db_key = Some("ab".into());
-        s.save(&t.ctx(Env::Sandbox, "")).unwrap();
-        // opened without asking, even though the passphrase source now says something else
-        assert_eq!(
-            Secrets::load(&t.ctx(Env::Sandbox, "something else"))
-                .unwrap()
-                .data
-                .db_key
-                .as_deref(),
-            Some("ab")
         );
     }
 
     #[test]
     fn database_is_encrypted_reloads_and_merges_two_writers() {
         let t = TempDir::new();
-        let ctx = t.ctx(Env::Production, PW);
+        let ctx = t.ctx(PW);
         let mut secrets = Secrets::load(&ctx).unwrap();
         let mut first = Database::open(&ctx, &mut secrets).unwrap();
         let mut second = Database::open(&ctx, &mut secrets).unwrap();

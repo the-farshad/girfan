@@ -1,13 +1,12 @@
 //! OFX and QFX statement files (Apple Card's export, or any bank's download).
 //!
 //! Both the older SGML form (tags without closing tags) and the XML form are read. Amounts are
-//! stored the way Plaid gives them, positive for money going out, so OFX amounts (negative for
-//! money going out) change sign.
+//! stored positive for money going out, so OFX amounts (negative for money going out) change
+//! sign.
 
 use crate::import::{classify, record};
-use crate::plaid::now;
 use crate::store::Database;
-use crate::util::digest;
+use crate::util::{digest, now};
 use regex::Regex;
 use rusqlite::params;
 use std::collections::HashMap;
@@ -161,8 +160,8 @@ pub fn import(
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::store::Secrets;
     use crate::store::tests::TempDir;
-    use crate::store::{Env, Secrets};
 
     pub const CARD_OFX: &str = "OFXHEADER:100
 DATA:OFXSGML
@@ -202,7 +201,7 @@ DATA:OFXSGML
     #[test]
     fn import_is_idempotent_and_marks_card_payments() {
         let t = TempDir::new();
-        let ctx = t.ctx(Env::Production, "correct horse battery staple");
+        let ctx = t.ctx("correct horse battery staple");
         let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
         assert_eq!(
             import(&mut db, "apple.ofx", CARD_OFX, None).unwrap(),

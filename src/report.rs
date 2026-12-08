@@ -1,6 +1,6 @@
 //! What the dashboards show, worked out from the database.
 //!
-//! Amounts follow Plaid: positive is money going out, negative is money coming in. Spending is
+//! Amounts: positive is money going out, negative is money coming in. Spending is
 //! everything going out except transfers between your own accounts, income, and credit card
 //! payments (the card purchases themselves are already counted).
 
@@ -46,6 +46,7 @@ pub fn when(days: i64) -> String {
 }
 
 pub struct Account {
+    pub id: Option<String>,
     pub institution: Option<String>,
     pub name: Option<String>,
     pub mask: Option<String>,
@@ -59,6 +60,7 @@ pub struct Account {
 impl Account {
     fn from(r: &Row) -> R<Self> {
         Ok(Account {
+            id: r.get("account_id").ok(),
             institution: r.get("institution")?,
             name: r.get("name")?,
             mask: r.get("mask")?,
@@ -222,6 +224,14 @@ pub fn alerts(c: &Connection, today: NaiveDate) -> R<Vec<(Level, String)>> {
             ));
         }
     }
+    // a bill or subscription of about its usual amount is no surprise
+    let regular = recurring(c, today)?;
+    let usual = |t: &Tx| {
+        let words = payee(t.merchant.as_deref().unwrap_or(&t.name));
+        regular
+            .iter()
+            .any(|r| r.active && r.words == words && (t.amount - r.amount).abs() <= 0.15 * r.amount)
+    };
     let since = (today - Duration::days(7)).to_string();
     for t in transactions(
         c,
@@ -232,7 +242,7 @@ pub fn alerts(c: &Connection, today: NaiveDate) -> R<Vec<(Level, String)>> {
             ..Filter::default()
         },
     )? {
-        if is_spending(t.category.as_deref(), t.detail.as_deref()) {
+        if is_spending(t.category.as_deref(), t.detail.as_deref()) && !usual(&t) {
             let place = t
                 .account
                 .as_ref()
@@ -249,38 +259,20 @@ pub fn alerts(c: &Connection, today: NaiveDate) -> R<Vec<(Level, String)>> {
             ));
         }
     }
-    let mut st =
-        c.prepare("SELECT item_id, institution, error, synced FROM items ORDER BY institution")?;
-    let items = st.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<String>>(3)?,
-        ))
-    })?;
-    for item in items {
-        let (id, inst, error, synced) = item?;
-        let inst = inst.unwrap_or_default();
-        if let Some(e) = error {
-            let hint = if e == "ITEM_LOGIN_REQUIRED" {
-                format!(
-                    ": log in again with girfan link --update {}",
-                    &id[..8.min(id.len())]
-                )
-            } else {
-                String::new()
-            };
-            out.push((Level::Red, format!("{inst}: {e}{hint}")));
-        } else if let Some(day) = synced
-            .as_deref()
-            .and_then(|s| s.get(..10))
-            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-            && (today - day).num_days() > 3
+    for r in regular {
+        if let Some(was) = r
+            .was
+            .filter(|w| r.active && r.amount > *w && (today - r.last).num_days() <= 45)
         {
             out.push((
                 Level::Yellow,
-                format!("{inst}: last synced {day}; run girfan sync"),
+                format!(
+                    "{} went up from {} to {} ({})",
+                    r.name,
+                    money(Some(was), false),
+                    money(Some(r.amount), false),
+                    r.every.to_lowercase()
+                ),
             ));
         }
     }
@@ -338,6 +330,15 @@ pub fn months(c: &Connection, today: NaiveDate, n: usize) -> R<Vec<(String, f64)
             (k, v)
         })
         .collect())
+}
+
+/// Money that came in during MONTH ("2026-11"): income, not transfers between your accounts.
+pub fn income(c: &Connection, month: &str) -> R<f64> {
+    c.query_row(
+        "SELECT COALESCE(-SUM(amount), 0) FROM transactions WHERE category = 'INCOME' AND substr(date, 1, 7) = ?1",
+        [month],
+        |r| r.get(0),
+    )
 }
 
 /// Spending by category in MONTH ("2026-11"), largest first.
@@ -549,6 +550,256 @@ pub fn walmart_orders(c: &Connection, limit: usize) -> R<Vec<Order>> {
     rows.collect()
 }
 
+/// How often a charge comes back: its usual number of days (or months) apart, the range of days
+/// allowed between two charges, how many charges show it, and how many come in a year.
+struct Cadence {
+    name: &'static str,
+    days: i64,
+    months: u32,
+    min: i64,
+    max: i64,
+    needed: usize,
+    per_year: f64,
+}
+
+#[rustfmt::skip]
+const CADENCES: &[Cadence] = &[
+    Cadence { name: "Weekly", days: 7, months: 0, min: 6, max: 8, needed: 4, per_year: 52.0 },
+    Cadence { name: "Every two weeks", days: 14, months: 0, min: 12, max: 16, needed: 4, per_year: 26.0 },
+    Cadence { name: "Monthly", days: 30, months: 1, min: 26, max: 35, needed: 3, per_year: 12.0 },
+    Cadence { name: "Every three months", days: 91, months: 3, min: 80, max: 100, needed: 3, per_year: 4.0 },
+    Cadence { name: "Every six months", days: 182, months: 6, min: 165, max: 200, needed: 2, per_year: 2.0 },
+    Cadence { name: "Yearly", days: 365, months: 12, min: 350, max: 380, needed: 2, per_year: 1.0 },
+];
+
+/// Words that banks and payment services put before the payee's name.
+const NOT_PAYEE: &[&str] = &[
+    "purchase",
+    "authorized",
+    "on",
+    "recurring",
+    "pos",
+    "debit",
+    "card",
+    "ach",
+    "checkcard",
+    "sq",
+    "tst",
+    "paypal",
+];
+
+/// The words that name who was paid, the same each time: "NETFLIX.COM 866-579-7172 CA" and
+/// "Netflix.com 8665797172 CA" both give "netflix com ca". Words with digits (phone, store and
+/// reference numbers) are left out.
+pub fn payee(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| {
+            !w.is_empty()
+                && !w.chars().any(|c| c.is_ascii_digit())
+                && !NOT_PAYEE.contains(&w.as_str())
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A charge that comes back on a schedule: a subscription, a bill, a membership.
+pub struct Recurring {
+    /// As the latest charge names it.
+    pub name: String,
+    /// Words that find its charges among the transactions.
+    pub words: String,
+    pub every: &'static str,
+    /// What one charge costs now: the latest, or the average of the last year's when it varies.
+    pub amount: f64,
+    pub varies: bool,
+    /// The amount before the latest charge, when the latest changed it.
+    pub was: Option<f64>,
+    pub last: NaiveDate,
+    pub next: NaiveDate,
+    /// Still charged: the account's statements since the last charge are not long enough to
+    /// have missed one.
+    pub active: bool,
+    pub yearly: f64,
+    pub account: Option<String>,
+    pub category: Option<String>,
+}
+
+struct Charge {
+    date: NaiveDate,
+    amount: f64,
+    name: String,
+    account_id: Option<String>,
+    account: Option<String>,
+    category: Option<String>,
+}
+
+fn middle(values: &[f64]) -> f64 {
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// CHARGES (by date) as a recurring charge, when they come back on a schedule. ENDS holds the
+/// last date in each account's statements.
+fn series(
+    words: &str,
+    charges: &[&Charge],
+    ends: &std::collections::HashMap<String, NaiveDate>,
+) -> Option<Recurring> {
+    // charges on the same day count as one
+    let mut days: Vec<(NaiveDate, f64)> = vec![];
+    for ch in charges {
+        match days.last_mut() {
+            Some((d, a)) if *d == ch.date => *a += ch.amount,
+            _ => days.push((ch.date, ch.amount)),
+        }
+    }
+    if days.len() < 2 {
+        return None;
+    }
+    let gaps: Vec<i64> = days
+        .windows(2)
+        .map(|w| (w[1].0 - w[0].0).num_days())
+        .collect();
+    let mut sorted = gaps.clone();
+    sorted.sort();
+    let typical = sorted[sorted.len() / 2];
+    let cad = CADENCES
+        .iter()
+        .find(|c| (c.min..=c.max).contains(&typical))?;
+    let fit = gaps
+        .iter()
+        .filter(|g| (cad.min..=cad.max).contains(*g))
+        .count();
+    if days.len() < cad.needed || (fit as f64) < 0.75 * gaps.len() as f64 {
+        return None;
+    }
+    let amounts: Vec<f64> = days.iter().map(|d| d.1).collect();
+    let near = |share: f64| {
+        let m = middle(&amounts);
+        amounts
+            .iter()
+            .filter(|a| (*a - m).abs() <= share * m)
+            .count() as f64
+            >= 0.75 * amounts.len() as f64
+    };
+    // two charges, or charges every week or two (as groceries can be), must cost about the same
+    if (days.len() == 2 && !near(0.05)) || (cad.days < 30 && !near(0.15)) {
+        return None;
+    }
+    let n = amounts.len();
+    let recent = &amounts[n.saturating_sub(cad.per_year as usize)..];
+    let changes = recent
+        .windows(2)
+        .filter(|w| (w[1] - w[0]).abs() >= 0.01)
+        .count();
+    let varies = changes > 1;
+    let latest = amounts[n - 1];
+    let amount = if varies {
+        recent.iter().sum::<f64>() / recent.len() as f64
+    } else {
+        latest
+    };
+    let was =
+        (!varies && n >= 2 && (latest - amounts[n - 2]).abs() >= 0.01).then(|| amounts[n - 2]);
+    let last = days[n - 1].0;
+    let next = if cad.months > 0 {
+        last.checked_add_months(chrono::Months::new(cad.months))?
+    } else {
+        last + Duration::days(cad.days)
+    };
+    let end = charges
+        .iter()
+        .filter_map(|c| c.account_id.as_ref().and_then(|a| ends.get(a)))
+        .max()
+        .copied()
+        .unwrap_or(last);
+    let newest = charges.last()?;
+    Some(Recurring {
+        name: newest.name.clone(),
+        words: words.to_string(),
+        every: cad.name,
+        amount,
+        varies,
+        was,
+        last,
+        next,
+        active: end <= last + Duration::days(cad.max + (cad.days / 4).max(3)),
+        yearly: amount * cad.per_year,
+        account: newest.account.clone(),
+        category: newest.category.clone(),
+    })
+}
+
+/// The charges of the last three years that come back on a schedule, still charged first, those
+/// costing most in a year first.
+pub fn recurring(c: &Connection, today: NaiveDate) -> R<Vec<Recurring>> {
+    let since = (today - Duration::days(3 * 365)).to_string();
+    let mut st = c.prepare(
+        "SELECT t.date, COALESCE(NULLIF(t.merchant, ''), t.name), t.amount, t.category, t.detail, t.account_id, \
+         a.name, a.mask FROM transactions t LEFT JOIN accounts a USING (account_id) \
+         WHERE t.amount > 0 AND t.date >= ?1 ORDER BY t.date, t.rowid",
+    )?;
+    let rows = st.query_map([&since], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, f64>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+        ))
+    })?;
+    let mut groups: std::collections::BTreeMap<String, Vec<Charge>> = Default::default();
+    for row in rows {
+        let (date, name, amount, category, detail, account_id, account, mask) = row?;
+        let (Ok(date), Some(name)) = (NaiveDate::parse_from_str(&date, "%Y-%m-%d"), name) else {
+            continue;
+        };
+        let words = payee(&name);
+        if words.is_empty() || !is_spending(category.as_deref(), detail.as_deref()) {
+            continue;
+        }
+        groups.entry(words).or_default().push(Charge {
+            date,
+            amount,
+            name,
+            account_id,
+            account: account.map(|a| a + &mask.map(|m| format!(" ··{m}")).unwrap_or_default()),
+            category: category.map(|k| label(Some(&k))),
+        });
+    }
+    let ends: std::collections::HashMap<String, NaiveDate> = c
+        .prepare("SELECT account_id, MAX(date) FROM transactions WHERE account_id IS NOT NULL GROUP BY 1")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .filter_map(Result::ok)
+        .filter_map(|(a, d)| Some((a, NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()?)))
+        .collect();
+    let mut out = vec![];
+    for (words, charges) in &groups {
+        let all: Vec<&Charge> = charges.iter().collect();
+        if let Some(r) = series(words, &all, &ends) {
+            out.push(r);
+            continue;
+        }
+        // one payee with several plans, such as an app store: each amount on its own
+        let mut plans: std::collections::BTreeMap<i64, Vec<&Charge>> = Default::default();
+        for ch in charges {
+            plans
+                .entry((ch.amount * 100.0).round() as i64)
+                .or_default()
+                .push(ch);
+        }
+        out.extend(plans.values().filter_map(|p| series(words, p, &ends)));
+    }
+    out.sort_by(|a, b| b.active.cmp(&a.active).then(b.yearly.total_cmp(&a.yearly)));
+    Ok(out)
+}
+
 /// The categories the transactions have, UNCATEGORIZED for none.
 pub fn category_keys(c: &Connection) -> R<Vec<String>> {
     let mut st = c.prepare(
@@ -558,18 +809,11 @@ pub fn category_keys(c: &Connection) -> R<Vec<String>> {
     rows.collect()
 }
 
-/// (latest sync time, number of linked banks).
-pub fn last_sync(c: &Connection) -> R<(Option<String>, i64)> {
-    c.query_row("SELECT MAX(synced), COUNT(*) FROM items", [], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use crate::store::tests::TempDir;
-    use crate::store::{Database, Env, Secrets};
+    use crate::store::{Database, Secrets};
 
     pub fn today() -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 11, 13).unwrap()
@@ -598,7 +842,7 @@ pub mod tests {
     }
 
     fn db(t: &TempDir) -> Database {
-        let ctx = t.ctx(Env::Production, "correct horse battery staple");
+        let ctx = t.ctx("correct horse battery staple");
         let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
         fill(&mut db);
         db
@@ -648,6 +892,137 @@ pub mod tests {
                 .unwrap()
                 .iter()
                 .any(|(_, s)| s.contains("large charge"))
+        );
+    }
+
+    #[test]
+    fn recurring_charges() {
+        assert_eq!(payee("NETFLIX.COM 866-579-7172 CA"), "netflix com ca");
+        assert_eq!(payee("Netflix.com 8665797172 CA"), "netflix com ca");
+        assert_eq!(payee("SQ *BLUE BOTTLE #0012"), "blue bottle");
+        assert_eq!(payee("PAYPAL *SPOTIFY 4029357733"), "spotify");
+
+        let t = TempDir::new();
+        let ctx = t.ctx("correct horse battery staple");
+        let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
+        let mut rows = vec![];
+        let mut add = |acct: &str, date: &str, name: &str, amount: f64, category: &str| {
+            let n = rows.len();
+            rows.push(format!(
+                "('r{n}', '{acct}', '{date}', '{name}', {amount}, {category})"
+            ));
+        };
+        for (i, m) in ["06", "07", "08", "09", "10", "11"].iter().enumerate() {
+            let price = if *m == "11" { 17.99 } else { 15.49 };
+            let phone = if i % 2 == 0 {
+                "866-579-7172"
+            } else {
+                "8665797172"
+            };
+            add(
+                "card",
+                &format!("2026-{m}-05"),
+                &format!("NETFLIX.COM {phone} CA"),
+                price,
+                "NULL",
+            );
+            add(
+                "card",
+                &format!("2026-{m}-03"),
+                "APPLE.COM/BILL 866-712-7753 CA",
+                2.99,
+                "NULL",
+            );
+            if *m != "11" {
+                add(
+                    "card",
+                    &format!("2026-{m}-18"),
+                    "APPLE.COM/BILL 866-712-7753 CA",
+                    10.99,
+                    "NULL",
+                );
+                add(
+                    "chk",
+                    &format!("2026-{m}-01"),
+                    "TRANSFER TO SAVINGS",
+                    500.0,
+                    "'TRANSFER_OUT'",
+                );
+            }
+        }
+        for (d, v) in [
+            ("07-20", 80.0),
+            ("08-20", 120.0),
+            ("09-19", 95.0),
+            ("10-21", 60.0),
+        ] {
+            add(
+                "chk",
+                &format!("2026-{d}"),
+                "CITY POWER EPAY 4471",
+                v,
+                "NULL",
+            );
+        }
+        for (d, v) in [
+            ("10-02", 45.0),
+            ("10-09", 120.0),
+            ("10-16", 80.0),
+            ("10-23", 33.0),
+            ("10-30", 150.0),
+            ("11-06", 60.0),
+        ] {
+            add("chk", &format!("2026-{d}"), "KROGER #123", v, "NULL");
+        }
+        for d in ["10-01", "10-03", "10-20", "11-08"] {
+            add("card", &format!("2026-{d}"), "SQ *BLUE BOTTLE", 5.0, "NULL");
+        }
+        for m in ["01", "02", "03", "04"] {
+            add(
+                "card",
+                &format!("2026-{m}-10"),
+                "GYM CLUB 0042",
+                30.0,
+                "NULL",
+            );
+        }
+        add("card", "2025-03-01", "DOMAIN REG", 12.0, "NULL");
+        add("card", "2026-03-02", "DOMAIN REG", 12.0, "NULL");
+        let sql = format!(
+            "INSERT INTO accounts (account_id, name, type) VALUES ('chk', 'Checking', 'depository'), ('card', 'Card', 'credit');
+             INSERT INTO transactions (transaction_id, account_id, date, name, amount, category) VALUES {};",
+            rows.join(",")
+        );
+        db.write(|c| c.execute_batch(&sql).map_err(|e| e.to_string()))
+            .unwrap();
+
+        let found = recurring(&db.conn, today()).unwrap();
+        let show = |r: &Recurring| {
+            format!(
+                "{} {} {:.2} {} {:?} {}",
+                r.name, r.every, r.amount, r.varies, r.was, r.active
+            )
+        };
+        let shown: Vec<String> = found.iter().map(show).collect();
+        assert_eq!(
+            shown,
+            vec![
+                "CITY POWER EPAY 4471 Monthly 88.75 true None true",
+                "NETFLIX.COM 8665797172 CA Monthly 17.99 false Some(15.49) true",
+                "APPLE.COM/BILL 866-712-7753 CA Monthly 10.99 false None true",
+                "APPLE.COM/BILL 866-712-7753 CA Monthly 2.99 false None true",
+                "DOMAIN REG Yearly 12.00 false None true",
+                "GYM CLUB 0042 Monthly 30.00 false None false",
+            ]
+        );
+        assert_eq!(found[1].next.to_string(), "2026-12-05");
+        assert_eq!(found[1].words, "netflix com ca");
+        assert!(
+            alerts(&db.conn, today())
+                .unwrap()
+                .iter()
+                .any(|(_, s)| s
+                    == "NETFLIX.COM 8665797172 CA went up from $15.49 to $17.99 (monthly)")
         );
     }
 

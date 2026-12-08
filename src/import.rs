@@ -4,14 +4,14 @@
 
 use crate::csv::{self, Layout};
 use crate::ofx;
-use crate::plaid::now;
 use crate::report::CARD_PAYMENT;
 use crate::store::{Ctx, Database};
-use crate::util::digest;
+use crate::util::{digest, now};
 use crate::walmart;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
 
 /// Which account a file goes to.
 #[derive(Clone)]
@@ -194,7 +194,10 @@ pub fn statement(
         return walmart::import(db, file, kind, &rows[h..]).map(Outcome::Done);
     }
     db.refresh()?;
-    let Some(layout) = layout.or_else(|| self::layout(&db.conn, &rows[h])) else {
+    let Some(layout) = layout
+        .or_else(|| self::layout(&db.conn, &rows[h]))
+        .or_else(|| csv::known(&rows[h]))
+    else {
         return Ok(Outcome::Setup);
     };
     if !layout.complete() {
@@ -224,10 +227,7 @@ pub fn statement(
             })?,
             None,
         ),
-        Target::New { name, card } => (
-            format!("csv:{}", digest(&name.trim().to_lowercase(), 16)),
-            Some((name.trim(), *card)),
-        ),
+        Target::New { name, card } => (account_id(name), Some((name.trim(), *card))),
     };
     let txns = csv::read(&rows[h + 1..], &layout);
     if txns.is_empty() {
@@ -329,6 +329,90 @@ pub fn statement(
     })
 }
 
+/// The id of the account girfan makes for NAME (on the Import page, or from an accounts file).
+fn account_id(name: &str) -> String {
+    format!("csv:{}", digest(&name.trim().to_lowercase(), 16))
+}
+
+/// What girfan does when it starts and when a page opens: the accounts of the file
+/// GIRFAN_ACCOUNTS names, when there is one, then the inbox.
+pub fn refresh(ctx: &Ctx, db: &mut Database) -> Vec<String> {
+    let file = std::env::var_os("GIRFAN_ACCOUNTS").filter(|p| Path::new(p).is_file());
+    let mut out = file
+        .map(|f| accounts_file(ctx, db, Path::new(&f)))
+        .unwrap_or_default();
+    out.extend(inbox(ctx, db));
+    out
+}
+
+/// Sets up the accounts listed in FILE, a CSV file with a header and lines of "account,kind",
+/// kind "card" or "bank": each is added when missing, and gets its inbox folder.
+pub fn accounts_file(ctx: &Ctx, db: &mut Database, file: &Path) -> Vec<String> {
+    let text = match fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => return vec![format!("{}: {e}", file.display())],
+    };
+    let wanted: Vec<(String, &str)> = csv::rows(&text)
+        .iter()
+        .skip(1)
+        .filter_map(|r| {
+            let name = r.first()?.trim();
+            let kind = r
+                .get(1)
+                .map(|k| k.trim().to_lowercase())
+                .unwrap_or_default();
+            (!name.is_empty() && !name.contains('/')).then(|| {
+                let kind = if kind == "card" {
+                    "credit"
+                } else {
+                    "depository"
+                };
+                (name.to_string(), kind)
+            })
+        })
+        .collect();
+    for (name, _) in &wanted {
+        let _ = fs::create_dir_all(ctx.dir.join("inbox").join(name));
+    }
+    let new: Vec<&(String, &str)> = wanted
+        .iter()
+        .filter(|(name, kind)| {
+            let have: Option<String> = db
+                .conn
+                .query_row(
+                    "SELECT type FROM accounts WHERE account_id = ?1",
+                    [account_id(name)],
+                    |r| r.get(0),
+                )
+                .ok();
+            have.as_deref() != Some(*kind)
+        })
+        .collect();
+    if new.is_empty() {
+        return vec![];
+    }
+    let saved = db.write(|c| {
+        for (name, kind) in &new {
+            c.execute(
+                "INSERT INTO accounts (account_id, institution, name, type, updated) VALUES (?1, ?2, ?2, ?3, ?4) \
+                 ON CONFLICT (account_id) DO UPDATE SET type = excluded.type",
+                params![account_id(name), name, kind, now()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+    match saved {
+        Ok(()) => vec![format!(
+            "{} account{} set up from {}",
+            new.len(),
+            if new.len() == 1 { "" } else { "s" },
+            file.display()
+        )],
+        Err(e) => vec![e],
+    }
+}
+
 /// Imports the files in the inbox folder, then deletes them. CSV files go in a folder named
 /// after their account, or straight in the inbox when their layout knows the account. Files
 /// that cannot be read stay, and a line says why.
@@ -391,10 +475,10 @@ pub fn inbox(ctx: &Ctx, db: &mut Database) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Secrets;
     use crate::store::tests::TempDir;
-    use crate::store::{Env, Secrets};
 
-    const CARD_CSV: &str = "Trans. Date,Post Date,Description,Amount,Category\n\
+    const CARD_CSV: &str = "Trans. Date,Post Date,Description,Amount,Category,Notes\n\
         11/02/2026,11/03/2026,COFFEE PLACE,4.50,Restaurants\n\
         11/02/2026,11/03/2026,COFFEE PLACE,4.50,Restaurants\n\
         11/04/2026,11/04/2026,FUEL STOP,40.00,Gasoline\n\
@@ -407,7 +491,7 @@ mod tests {
     #[test]
     fn csv_needs_setup_once_then_imports_without_duplicates() {
         let t = TempDir::new();
-        let ctx = t.ctx(Env::Production, "correct horse battery staple");
+        let ctx = t.ctx("correct horse battery staple");
         let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
         let file = CARD_CSV.as_bytes();
         let new = Target::New {
@@ -454,6 +538,40 @@ mod tests {
     }
 
     #[test]
+    fn known_exports_and_accounts_from_a_file() {
+        let t = TempDir::new();
+        let ctx = t.ctx("correct horse battery staple");
+        let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
+        let file = t.0.join("accounts.csv");
+        fs::write(
+            &file,
+            "account,kind\nCard A,card\nBank B Checking,bank\nbad/name,bank\n",
+        )
+        .unwrap();
+        assert_eq!(
+            accounts_file(&ctx, &mut db, &file),
+            vec![format!("2 accounts set up from {}", file.display())]
+        );
+        assert!(accounts_file(&ctx, &mut db, &file).is_empty()); // nothing new, nothing saved
+        assert!(ctx.dir.join("inbox/Bank B Checking").is_dir());
+        let kind: String = db
+            .conn
+            .query_row("SELECT type FROM accounts WHERE name = 'Card A'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kind, "credit");
+
+        // a known export needs no setup: into the folder's account straight from the inbox
+        let known = "Trans. Date,Post Date,Description,Amount,Category\n11/02/2026,11/03/2026,COFFEE,4.50,Restaurants\n";
+        fs::write(ctx.dir.join("inbox/Card A/x.csv"), known).unwrap();
+        assert_eq!(
+            inbox(&ctx, &mut db),
+            vec!["Card A: 1 new of 1 transactions in x.csv"]
+        );
+    }
+
+    #[test]
     fn bank_rows_are_told_apart() {
         let k = |d: &str, a: f64| classify(d, a, false).map(|r| r.0);
         assert_eq!(k("PAYROLL SAMPLE EMPLOYER", -2000.0), Some("INCOME"));
@@ -468,7 +586,7 @@ mod tests {
     #[test]
     fn bank_ids_and_payment_types() {
         let t = TempDir::new();
-        let ctx = t.ctx(Env::Production, "correct horse battery staple");
+        let ctx = t.ctx("correct horse battery staple");
         let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
         let card = |name: &str| Target::New {
             name: name.into(),
@@ -533,7 +651,7 @@ mod tests {
     #[test]
     fn the_inbox_imports_known_files_and_keeps_the_rest() {
         let t = TempDir::new();
-        let ctx = t.ctx(Env::Production, "correct horse battery staple");
+        let ctx = t.ctx("correct horse battery staple");
         let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
         let dir = ctx.dir.join("inbox");
         fs::create_dir_all(dir.join("Nobody")).unwrap();

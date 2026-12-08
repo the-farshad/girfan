@@ -1,20 +1,17 @@
-//! The dashboard as a web page on this computer, and the page that links banks with Plaid Link.
+//! The dashboard as a web page on this computer.
 //!
-//! The server listens on 127.0.0.1 only, on a random port, while `girfan web` or `girfan link`
-//! runs. In a container, GIRFAN_LISTEN (such as 0.0.0.0:8080) sets the address and port; the
+//! The server listens on 127.0.0.1 only, on a random port, while `girfan web` runs. In a container, GIRFAN_LISTEN (such as 0.0.0.0:8080) sets the address and port; the
 //! page still answers only to 127.0.0.1 and that port, where the container is published. It needs the one-time address printed in the terminal, which sets a cookie for the
 //! rest of the visit. Requests for any other host name are refused (against DNS rebinding),
 //! changes must come from the page itself, and the dashboard pages may load nothing from outside.
 
 use crate::csv::{self, Layout};
 use crate::import::{self, Outcome, Target};
-use crate::plaid::Plaid;
 use crate::report::{self as rp, Filter, Level};
-use crate::store::{Ctx, Database, Env, Pass, Secrets};
+use crate::store::{Ctx, Database, Pass, Secrets};
 use crate::util::{esc, hex, money, random, same};
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use rusqlite::Connection;
-use serde_json::json;
 use std::cell::Cell;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -33,7 +30,8 @@ font-variant-numeric:tabular-nums}
 .band .inner,main{max-width:1120px;margin:0 auto;padding-left:20px;padding-right:20px}
 .band .inner{padding-top:14px;padding-bottom:26px}
 .top{display:flex;flex-wrap:wrap;align-items:center;gap:6px 20px}
-.brand{font-weight:700;font-size:21px;color:var(--band-ink);text-decoration:none;margin-right:auto}
+.brand{display:inline-flex;align-items:center;gap:9px;font-weight:700;font-size:22px;letter-spacing:-.01em;
+color:var(--band-ink);text-decoration:none;margin-right:auto}.brand svg{width:34px;height:34px;flex:none}
 .top nav{display:flex;flex-wrap:wrap;gap:2px}
 .top nav a{color:var(--band-mut);text-decoration:none;padding:6px 11px;border-radius:7px}
 .top nav a:hover{color:var(--band-ink);background:rgba(255,255,255,.08)}
@@ -51,12 +49,12 @@ h2{font-size:17px;font-weight:650;margin:0 0 12px}
 section,.panel{margin:0 0 22px}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px 20px}
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr));gap:22px;margin:0 0 22px;align-items:start}
-.two>*{margin:0}
-.mut{color:var(--mut)}.in{color:var(--in)}
+.two>*{margin:0}.two.even{align-items:stretch}
+.mut{color:var(--mut)}.in{color:var(--in)}.warn{color:var(--warn)}.bad{color:var(--bad)}
 table{width:100%;border-collapse:collapse}
 td,th{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
 tr:last-child td{border-bottom:0}
-th{font-weight:600;color:var(--mut);font-size:13px}
+th{font-weight:600;color:var(--mut);font-size:13px;white-space:nowrap}
 td:first-child,th:first-child{padding-left:0}td:last-child,th:last-child{padding-right:0}
 .n{text-align:right;white-space:nowrap}.date{white-space:nowrap;color:var(--mut);width:1%}
 .sub{display:block;color:var(--mut);font-size:13px}
@@ -89,10 +87,21 @@ border-bottom:1px solid var(--line)}
 .col .m{position:absolute;top:100%;margin-top:6px;font-size:12px;color:var(--mut)}
 details{margin-top:10px;font-size:14px}summary{cursor:pointer;color:var(--mut)}
 .preview td,.preview th{white-space:nowrap;font-size:14px}
+.stack>*:last-child{margin-bottom:0}
+tr.month th{padding:24px 0 8px;font-size:14px;color:var(--ink);border-bottom:2px solid var(--line)}
+tr.month div{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 12px}
+tr.month span{font-weight:400;color:var(--mut)}tr.month:first-child th{padding-top:2px}
 .empty{text-align:center;padding:40px 20px}.empty p{color:var(--mut);max-width:52ch;margin:0 auto 18px}
-.syncline{display:flex;gap:12px;align-items:center;justify-content:flex-end;margin:0 0 14px}
 @media (max-width:620px){.fig b{font-size:29px}.figs{gap:12px 36px}.band h1{font-size:23px}.panel{padding:14px}}
 ";
+
+/// The mark: a coin in a denim pocket. Shown in the header, and as the tab's icon.
+const LOGO: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' aria-hidden='true'>\
+<circle cx='20' cy='8.4' r='6.6' fill='#e0a84a'/>\
+<circle cx='20' cy='8.4' r='4' fill='none' stroke='#a8741f' stroke-width='1.3'/>\
+<path d='M4.5 11.5h23v10.2L16 28.8 4.5 21.7z' fill='#2f5a94' stroke='#dfe7f1' stroke-width='1.3' stroke-linejoin='round'/>\
+<path d='M7.8 14.6h16.4v5.7L16 25.2 7.8 20.3z' fill='none' stroke='#e0a84a' stroke-width='1.2' \
+stroke-dasharray='2 1.5' stroke-linejoin='round'/></svg>";
 
 type Page = Response<Cursor<Vec<u8>>>;
 
@@ -116,10 +125,6 @@ fn reply(code: u16, ctype: &str, body: impl Into<Vec<u8>>, extra: &[(&str, &str)
             r.with_header(Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("an ASCII header"))
         },
     )
-}
-
-fn json_reply(v: serde_json::Value) -> Page {
-    reply(200, "application/json", v.to_string(), &[])
 }
 
 fn decode(s: &str) -> String {
@@ -169,9 +174,9 @@ fn page(active: &str, title: &str, head: &str, body: &str, flash: &str) -> Strin
     let nav: String = [
         ("/", "Overview"),
         ("/tx", "Transactions"),
+        ("/recurring", "Recurring"),
         ("/walmart", "Walmart"),
         ("/import", "Import"),
-        ("/link", "Link a bank"),
     ]
     .iter()
     .map(|(href, name)| {
@@ -199,11 +204,15 @@ fn page(active: &str, title: &str, head: &str, body: &str, flash: &str) -> Strin
     } else {
         format!("<div class=flash role=status>{}</div>", esc(flash))
     };
+    let icon = LOGO
+        .replace('#', "%23")
+        .replace('<', "%3C")
+        .replace('>', "%3E");
     format!(
         "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>\
-         <title>{}</title><style>{CSS}</style></head><body><header class=band><div class=inner><div class=top>\
-         <a class=brand href='/'>girfan</a>{nav}</div><hr class=stitch>{head}</div></header>\
-         <main>{flash}{body}</main></body></html>",
+         <title>{}</title><link rel=icon href=\"data:image/svg+xml,{icon}\"><style>{CSS}</style></head><body>\
+         <header class=band><div class=inner><div class=top><a class=brand href='/'>{LOGO}<span>girfan</span></a>{nav}</div>\
+         <hr class=stitch>{head}</div></header><main>{flash}{body}</main></body></html>",
         esc(title)
     )
 }
@@ -253,12 +262,29 @@ fn account_list(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
     rows.collect()
 }
 
-fn tx_table(rows: &[rp::Tx], today: NaiveDate) -> String {
+/// Transactions as a table; with MONTHS, under a heading for each month with what it spent.
+fn tx_table(rows: &[rp::Tx], today: NaiveDate, months: bool) -> String {
     if rows.is_empty() {
         return "<p class=mut>No transactions match.</p>".into();
     }
     let mut out = String::from("<div class=wrap><table>");
+    let mut month = "";
     for t in rows {
+        let key = t.date.get(..7).unwrap_or("");
+        if months && key != month {
+            month = key;
+            let spent: f64 = rows
+                .iter()
+                .filter(|x| x.date.starts_with(month) && x.amount > 0.0)
+                .filter(|x| rp::is_spending(x.category.as_deref(), x.detail.as_deref()))
+                .map(|x| x.amount)
+                .sum();
+            out += &format!(
+                "<tr class=month><th colspan=3><div>{}<span>{} spent</span></div></th></tr>",
+                esc(&month_name(month, "%B %Y")),
+                esc(&money(Some(spent), false))
+            );
+        }
         let amount = -t.amount;
         let mut about = vec![];
         if let Some(a) = &t.account {
@@ -269,7 +295,11 @@ fn tx_table(rows: &[rp::Tx], today: NaiveDate) -> String {
         }
         out += &format!(
             "<tr><td class=date>{}</td><td>{}<span class=sub>{}</span></td><td class='n{}'>{}</td></tr>",
-            esc(&day(&t.date, today)),
+            esc(&if months {
+                day(&t.date, t.date.parse().unwrap_or(today)) // the heading says the year
+            } else {
+                day(&t.date, today)
+            }),
             esc(&t.description()),
             esc(&about.join(", ")),
             if amount > 0.0 { " in" } else { "" },
@@ -343,17 +373,17 @@ fn hbars(rows: &[(String, f64)]) -> String {
         .collect()
 }
 
-pub fn dashboard(
-    c: &Connection,
-    env: Env,
-    today: NaiveDate,
-    flash: &str,
-) -> rusqlite::Result<String> {
+pub fn dashboard(c: &Connection, today: NaiveDate, flash: &str) -> rusqlite::Result<String> {
     let (accounts, assets, debts) = rp::balances(c)?;
     let months = rp::months(c, today, 12)?;
     let (this, before) = (&months[months.len() - 1], &months[months.len() - 2]);
+    let regular: Vec<rp::Recurring> = rp::recurring(c, today)?
+        .into_iter()
+        .filter(|r| r.active)
+        .collect();
     let mut head = String::from("<div class=figs>");
-    if !accounts.is_empty() {
+    // statement files often carry no balance: no net worth then, rather than a wrong one
+    if accounts.iter().any(|a| a.current.is_some()) {
         head += &format!(
             "<div class=fig><span>Net worth</span><b>{}</b><small>{} owned, {} owed</small></div>",
             esc(&money(Some(assets - debts), false)),
@@ -368,26 +398,29 @@ pub fn dashboard(
         month_name(&before.0, "%B"),
         esc(&money(Some(before.1), false))
     );
-    if env == Env::Sandbox {
-        head +=
-            "<div class=fig><span>Data</span><b>Sandbox</b><small>Plaid's test bank</small></div>";
+    let (came, came_before) = (rp::income(c, &this.0)?, rp::income(c, &before.0)?);
+    if came > 0.0 || came_before > 0.0 {
+        head += &format!(
+            "<div class=fig><span>Income in {}</span><b>{}</b><small>{}: {}</small></div>",
+            month_name(&this.0, "%B"),
+            esc(&money(Some(came), false)),
+            month_name(&before.0, "%B"),
+            esc(&money(Some(came_before), false))
+        );
+    }
+    if !regular.is_empty() {
+        head += &format!(
+            "<div class=fig><span>Recurring each month</span><b>{}</b><small>{} bills and subscriptions</small></div>",
+            esc(&money(
+                Some(regular.iter().map(|r| r.yearly).sum::<f64>() / 12.0),
+                false
+            )),
+            regular.len()
+        );
     }
     head += "</div>";
 
     let mut b = String::new();
-    let (last, banks) = rp::last_sync(c)?;
-    if banks > 0 {
-        b += &format!(
-            "<form method=post action='/sync' class=syncline><span class=mut>{banks} linked bank{}{}</span>\
-             <button class=quiet>Sync now</button></form>",
-            if banks == 1 { "" } else { "s" },
-            last.map(|l| format!(
-                ", synced {}",
-                esc(&l.replace('T', " ").chars().take(16).collect::<String>())
-            ))
-            .unwrap_or_default()
-        );
-    }
     let recent = rp::transactions(
         c,
         &Filter {
@@ -395,9 +428,33 @@ pub fn dashboard(
             ..Filter::default()
         },
     )?;
-    if accounts.is_empty() && recent.is_empty() {
-        b += "<section class='panel empty'><h2>Add your first statements</h2><p>Import the files your bank, card \
-              or Walmart lets you download: CSV, OFX, QFX or QBO.</p><a class=button href='/import'>Import statements</a></section>";
+    // accounts with neither a balance nor a transaction are named in one line, not listed
+    let latest: std::collections::HashMap<String, String> = c
+        .prepare("SELECT account_id, MAX(date) FROM transactions WHERE account_id IS NOT NULL GROUP BY 1")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let through = |a: &rp::Account| a.id.as_ref().and_then(|i| latest.get(i));
+    let (shown, waiting): (Vec<&rp::Account>, Vec<&rp::Account>) = accounts
+        .iter()
+        .partition(|a| a.current.is_some() || through(a).is_some());
+    let waiting = if waiting.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<p class=mut>No statements yet for {}. <a href='/import'>Import statements</a></p>",
+            esc(&waiting
+                .iter()
+                .map(|a| a.title())
+                .collect::<Vec<_>>()
+                .join(", "))
+        )
+    };
+    if recent.is_empty() {
+        b += &format!(
+            "<section class='panel empty'><h2>Add your first statements</h2><p>Import the files your bank, card \
+             or Walmart lets you download: CSV, OFX, QFX or QBO.</p><a class=button href='/import'>Import statements</a>\
+             {waiting}</section>"
+        );
         return Ok(page("/", "girfan", &head, &b, flash));
     }
     for (level, text) in rp::alerts(c, today)? {
@@ -409,7 +466,7 @@ pub fn dashboard(
     }
     let cats: Vec<(String, f64)> = rp::categories(c, &this.0)?.into_iter().take(8).collect();
     b += &format!(
-        "<div class=two><section class=panel><h2>Spending per month</h2>{}</section>\
+        "<div class='two even'><section class=panel><h2>Spending per month</h2>{}</section>\
          <section class=panel><h2>{} by category</h2>{}</section></div>",
         month_chart(&months),
         month_name(&this.0, "%B"),
@@ -417,16 +474,20 @@ pub fn dashboard(
     );
 
     let mut list = String::new();
-    for a in &accounts {
+    for a in &shown {
         let debt = rp::is_debt(a.kind.as_deref());
         let kind = match a.kind.as_deref() {
             Some("credit") => "Credit card".to_string(),
             Some("depository") => "Bank account".to_string(),
             k => capitalized(a.subtype.as_deref().or(k).unwrap_or("")),
         };
+        let kind = match through(a) {
+            Some(d) => format!("{kind}, statements through {}", day(d, today)),
+            None => kind,
+        };
         let (balance, note) = match a.current {
             Some(v) => (money(Some(v), false), if debt { "owed" } else { "" }),
-            None => ("–".to_string(), "not in its files"),
+            None => (String::new(), ""),
         };
         list += &format!(
             "<tr><td>{}<span class=sub>{}</span></td><td class=n>{}<span class=sub>{}</span></td></tr>",
@@ -436,13 +497,40 @@ pub fn dashboard(
             note
         );
     }
+    // the bills and subscriptions due in the next 30 days
+    let mut soon: Vec<&rp::Recurring> = regular
+        .iter()
+        .filter(|r| r.next >= today && r.next <= today + Duration::days(30))
+        .collect();
+    soon.sort_by_key(|r| r.next);
+    let coming = if soon.is_empty() {
+        String::new()
+    } else {
+        let rows: String = soon
+            .iter()
+            .map(|r| {
+                format!(
+                    "<tr><td class=date>{}</td><td>{}<span class=sub>{}</span></td><td class=n>{}</td></tr>",
+                    esc(&day(&r.next.to_string(), today)),
+                    esc(&r.name),
+                    esc(&rp::when((r.next - today).num_days())),
+                    esc(&money(Some(r.amount), false))
+                )
+            })
+            .collect();
+        format!(
+            "<section class=panel><h2>Coming up</h2><table>{rows}</table>\
+             <p><a href='/recurring'>All recurring charges</a></p></section>"
+        )
+    };
     b += &format!(
-        "<div class=two><section class=panel><h2>Accounts</h2><table>{list}</table></section>\
-         <section class=panel><h2>Recent transactions</h2>{}<p><a href='/tx'>All transactions</a></p></section></div>",
-        tx_table(&recent, today)
+        "<div class=two><section class=panel><h2>Recent transactions</h2>{}<p><a href='/tx'>All transactions</a></p>\
+         </section><div class=stack>{coming}<section class=panel><h2>Accounts</h2><table>{list}</table>{waiting}\
+         </section></div></div>",
+        tx_table(&recent, today, false)
     );
 
-    // statement, minimum and due date come with linked cards only
+    // the cards whose statement balance, minimum or due date is known
     let due_days = rp::setting(c, "due_days", rp::DUE_DAYS);
     let cards: Vec<rp::Card> = rp::cards(c, today)?
         .into_iter()
@@ -560,7 +648,7 @@ pub fn transactions_page(
          <label>Words in the description<input name=q value='{}' placeholder='Optional'></label>\
          <button>Show</button></div></form><section class=panel>{}</section>",
         esc(text),
-        tx_table(&rows, today)
+        tx_table(&rows, today, true)
     );
     Ok(page("/tx", "girfan · transactions", &head, &body, ""))
 }
@@ -711,6 +799,105 @@ pub fn import_page(
     }
     b += "</section>";
     Ok(page("/import", "girfan · import", head, &b, flash))
+}
+
+pub fn recurring_page(c: &Connection, today: NaiveDate) -> rusqlite::Result<String> {
+    let all = rp::recurring(c, today)?;
+    let (active, stopped): (Vec<&rp::Recurring>, Vec<&rp::Recurring>) =
+        all.iter().partition(|r| r.active);
+    let yearly: f64 = active.iter().map(|r| r.yearly).sum();
+    let head = if active.is_empty() {
+        "<h1>Recurring charges</h1><p class=lead>Subscriptions, bills and memberships: the charges that come \
+         back on a schedule.</p>"
+            .to_string()
+    } else {
+        format!(
+            "<div class=figs><div class=fig><span>Recurring each month</span><b>{}</b><small>{} a year</small></div>\
+             <div class=fig><span>Bills and subscriptions</span><b>{}</b><small>still charged</small></div></div>",
+            esc(&money(Some(yearly / 12.0), false)),
+            esc(&money(Some(yearly), false)),
+            active.len()
+        )
+    };
+    if all.is_empty() {
+        let body = "<section class='panel empty'><h2>No recurring charges found yet</h2><p>A charge shows here once \
+                    your statements hold it three times on a schedule (a yearly one twice), such as a subscription \
+                    or a monthly bill.</p><a class=button href='/import'>Import statements</a></section>";
+        return Ok(page("/recurring", "girfan · recurring", &head, body, ""));
+    }
+    let link = |r: &rp::Recurring| {
+        format!(
+            "<a href='/tx?q={}'>{}</a>",
+            esc(&r.words.replace(' ', "+")),
+            esc(&r.name)
+        )
+    };
+    let about = |r: &rp::Recurring| {
+        [
+            Some(r.every.to_string()),
+            r.account.clone(),
+            r.category.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
+    };
+    let mut b = String::new();
+    if !active.is_empty() {
+        b += "<section class=panel><h2>Still charged</h2><div class=wrap><table><tr><th>Charge</th><th>Next</th>\
+              <th class=n>Amount</th></tr>";
+        for r in &active {
+            let next = if r.next >= today {
+                rp::when((r.next - today).num_days())
+            } else {
+                "not in your statements yet".into()
+            };
+            let change = match r.was {
+                Some(w) if r.amount > w => {
+                    format!(
+                        "<span class='sub warn'>up from {}</span>",
+                        esc(&money(Some(w), false))
+                    )
+                }
+                Some(w) => format!(
+                    "<span class=sub>down from {}</span>",
+                    esc(&money(Some(w), false))
+                ),
+                None if r.varies => "<span class=sub>average; it varies</span>".into(),
+                None => String::new(),
+            };
+            b += &format!(
+                "<tr><td>{}<span class=sub>{}</span></td><td class=date>{}<span class=sub>{}</span></td>\
+                 <td class=n>{}{change}<span class=sub>{} a year</span></td></tr>",
+                link(r),
+                esc(&about(r)),
+                esc(&day(&r.next.to_string(), today)),
+                esc(&next),
+                esc(&money(Some(r.amount), false)),
+                esc(&money(Some(r.yearly), false))
+            );
+        }
+        b += "</table></div></section>";
+    }
+    if !stopped.is_empty() {
+        b += "<section class=panel><h2>No longer charged</h2><p class=mut>Missing from the newer statements of \
+              the same account.</p><div class=wrap><table><tr><th>Charge</th><th>Last charged</th>\
+              <th class=n>Amount</th></tr>";
+        for r in &stopped {
+            b += &format!(
+                "<tr><td>{}<span class=sub>{}</span></td><td class=date>{}</td><td class=n>{}</td></tr>",
+                link(r),
+                esc(&about(r)),
+                esc(&day(&r.last.to_string(), today)),
+                esc(&money(Some(r.amount), false))
+            );
+        }
+        b += "</table></div></section>";
+    }
+    b += "<p class=mut>girfan finds these by payee, by how regularly they come, and, for weekly ones, by an \
+          amount that hardly changes.</p>";
+    Ok(page("/recurring", "girfan · recurring", &head, &b, ""))
 }
 
 pub fn walmart_page(c: &Connection, today: NaiveDate) -> rusqlite::Result<String> {
@@ -892,9 +1079,8 @@ fn unlock_page(choose: bool, error: &str) -> String {
 
 /// The passphrase form of `girfan serve`: the context and secrets it unlocked, or the page to
 /// show instead. A wrong passphrase costs a second, against guessing.
-fn unlock(req: &mut Request, env: Env, dir: &Path, host: &str) -> Result<(Ctx, Secrets), Page> {
+fn unlock(req: &mut Request, dir: &Path, host: &str) -> Result<(Ctx, Secrets), Page> {
     let ctx = |pass| Ctx {
-        env,
         dir: dir.to_path_buf(),
         pass,
     };
@@ -934,50 +1120,9 @@ fn unlock(req: &mut Request, env: Env, dir: &Path, host: &str) -> Result<(Ctx, S
     }
 }
 
-/// Plaid Link; this page alone loads Plaid's script, which Plaid requires to come from its site.
-pub fn link_page(update: bool) -> String {
-    let script = "
-const msg = document.getElementById('msg');
-const post = (url, body) => fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'},
-  body: JSON.stringify(body || {})}).then(r => r.json());
-(async () => {
-  const t = await post('/api/link-token');
-  if (t.error) { msg.textContent = t.error; return; }
-  Plaid.create({
-    token: t.link_token,
-    onSuccess: async (public_token, metadata) => {
-      msg.textContent = 'Linked ' + ((metadata.institution || {}).name || 'the bank') + '. Reading its accounts and transactions…';
-      const r = await post(UPDATE ? '/api/updated' : '/api/exchange', {public_token});
-      msg.textContent = r.error || r.message;
-    },
-    onExit: (err) => { msg.textContent = err ? 'Plaid: ' + (err.display_message || err.error_message || err.error_code)
-                                             : 'Closed without linking. Reload the page to try again.'; },
-  }).open();
-})();";
-    let body = format!(
-        "<section class=panel><p id=msg>Opening Plaid…</p><p class=mut>Plaid's window opens on this page. Banks with \
-         their own login page open it in a pop-up.</p></section>\
-         <script src='https://cdn.plaid.com/link/v2/stable/link-initialize.js'></script><script>const UPDATE = {update};{script}</script>"
-    );
-    let title = if update {
-        "Log in to a bank again"
-    } else {
-        "Link a bank"
-    };
-    page(
-        "/link",
-        "girfan · link a bank",
-        &format!("<h1>{title}</h1>"),
-        &body,
-        "",
-    )
-}
-
 pub struct App<'a> {
     pub ctx: &'a Ctx,
-    pub secrets: &'a mut Secrets,
     pub db: &'a mut Database,
-    pub update_item: Option<String>,
     pub token: String,
     pub host: String,
     flash: String,
@@ -994,19 +1139,10 @@ fn header<'r>(req: &'r Request, name: &'static str) -> Option<&'r str> {
 }
 
 impl<'a> App<'a> {
-    pub fn new(
-        ctx: &'a Ctx,
-        secrets: &'a mut Secrets,
-        db: &'a mut Database,
-        update_item: Option<String>,
-        host: String,
-        token: String,
-    ) -> Self {
+    pub fn new(ctx: &'a Ctx, db: &'a mut Database, host: String, token: String) -> Self {
         App {
             ctx,
-            secrets,
             db,
-            update_item,
             token,
             host,
             flash: String::new(),
@@ -1026,13 +1162,6 @@ impl<'a> App<'a> {
                 .filter_map(|p| p.trim().strip_prefix("girfan="))
                 .any(|v| same(v, &self.token))
         })
-    }
-
-    fn sync(&mut self) -> Result<String, String> {
-        let plaid = Plaid::new(self.ctx.env, self.secrets)?;
-        let mut log = vec![];
-        plaid.sync(self.db, self.secrets, &mut |m| log.push(m))?;
-        Ok(log.join("\n"))
     }
 
     /// Imports FILE, or keeps it for the setup page when it is a CSV file with new columns.
@@ -1153,7 +1282,7 @@ impl<'a> App<'a> {
         }
         // with `girfan serve`, a browser without the cookie is asked for the passphrase
         if LOCKABLE.with(Cell::get) && !self.cookie_ok(req) {
-            return match unlock(req, self.ctx.env, &self.ctx.dir, &self.host) {
+            return match unlock(req, &self.ctx.dir, &self.host) {
                 Ok(_) => self.enter(),
                 Err(page) => page,
             };
@@ -1184,7 +1313,7 @@ impl<'a> App<'a> {
                     return reply(500, "text/plain", e, &[]);
                 }
                 if matches!(path.as_str(), "/" | "/import") {
-                    let read = import::inbox(self.ctx, self.db);
+                    let read = import::refresh(self.ctx, self.db);
                     if !read.is_empty() {
                         let earlier = std::mem::take(&mut self.flash);
                         self.flash =
@@ -1192,13 +1321,9 @@ impl<'a> App<'a> {
                     }
                 }
                 let html = match path.as_str() {
-                    "/" => dashboard(
-                        &self.db.conn,
-                        self.ctx.env,
-                        today,
-                        &std::mem::take(&mut self.flash),
-                    ),
+                    "/" => dashboard(&self.db.conn, today, &std::mem::take(&mut self.flash)),
                     "/tx" => transactions_page(&self.db.conn, today, &q),
+                    "/recurring" => recurring_page(&self.db.conn, today),
                     "/walmart" => walmart_page(&self.db.conn, today),
                     "/import" => import_page(
                         &self.db.conn,
@@ -1210,14 +1335,6 @@ impl<'a> App<'a> {
                         Some(p) => setup_page(&self.db.conn, p, &std::mem::take(&mut self.flash)),
                         None => return reply(303, "text/plain", "", &[("Location", "/import")]),
                     },
-                    "/link" => {
-                        return reply(
-                            200,
-                            "text/html; charset=utf-8",
-                            link_page(self.update_item.is_some()),
-                            &[("Content-Security-Policy", "frame-ancestors 'none'")],
-                        );
-                    }
                     _ => return reply(404, "text/plain", "not found", &[]),
                 };
                 match html {
@@ -1235,8 +1352,6 @@ impl<'a> App<'a> {
                 if !self.cookie_ok(req) || header(req, "Origin") != Some(origin.as_str()) {
                     return reply(403, "text/plain", "forbidden", &[]);
                 }
-                let json = header(req, "Content-Type")
-                    .is_some_and(|t| t.split(';').next() == Some("application/json"));
                 let ctype = header(req, "Content-Type").unwrap_or("").to_string();
                 let limit = if path == "/import" {
                     UPLOAD_LIMIT
@@ -1254,10 +1369,6 @@ impl<'a> App<'a> {
                 let mut body = vec![];
                 let _ = req.as_reader().take(limit as u64).read_to_end(&mut body);
                 match path.as_str() {
-                    "/sync" => {
-                        self.flash = self.sync().unwrap_or_else(|e| e);
-                        reply(303, "text/plain", "", &[("Location", "/")])
-                    }
                     "/import" => {
                         self.upload(&ctype, &body);
                         self.after_import()
@@ -1271,45 +1382,6 @@ impl<'a> App<'a> {
                         self.setup(&body);
                         self.after_import()
                     }
-                    _ if !json => reply(415, "text/plain", "JSON only", &[]),
-                    "/api/link-token" => {
-                        let token = self
-                            .update_item
-                            .as_ref()
-                            .and_then(|i| self.secrets.data.tokens.get(i))
-                            .cloned();
-                        match Plaid::new(self.ctx.env, self.secrets)
-                            .and_then(|p| p.link_token(token.as_deref()).map_err(|e| e.to_string()))
-                        {
-                            Ok(t) => json_reply(json!({"link_token": t})),
-                            Err(e) => json_reply(json!({"error": format!("Plaid: {e}")})),
-                        }
-                    }
-                    "/api/exchange" => {
-                        let public = serde_json::from_slice::<serde_json::Value>(&body)
-                            .ok()
-                            .and_then(|v| v["public_token"].as_str().map(String::from));
-                        let Some(public) = public else {
-                            return json_reply(json!({"error": "no public_token"}));
-                        };
-                        let linked = Plaid::new(self.ctx.env, self.secrets)
-                            .and_then(|p| p.add_item(self.ctx, self.db, self.secrets, &public));
-                        match linked {
-                            Ok(name) => {
-                                let log = self.sync().unwrap_or_else(|e| e);
-                                json_reply(
-                                    json!({"message": format!("Linked {name}.\n{log}\nYou can link another bank, or go to the dashboard.")}),
-                                )
-                            }
-                            Err(e) => json_reply(json!({"error": e})),
-                        }
-                    }
-                    "/api/updated" => match self.sync() {
-                        Ok(log) => {
-                            json_reply(json!({"message": format!("Logged in again.\n{log}")}))
-                        }
-                        Err(e) => json_reply(json!({"error": e})),
-                    },
                     _ => reply(404, "text/plain", "not found", &[]),
                 }
             }
@@ -1350,20 +1422,20 @@ fn listen() -> Result<(Server, String), String> {
 
 /// `girfan serve`: the web page, running all the time and locked until the passphrase is typed
 /// on it.
-pub fn serve_locked(env: Env, dir: PathBuf) -> Result<(), String> {
+pub fn serve_locked(dir: PathBuf) -> Result<(), String> {
     let (server, host) = listen()?;
     eprintln!(
         "girfan: open http://{host}/ and type your passphrase (only this computer can reach it)"
     );
-    run_locked(&server, env, &dir, &host);
+    run_locked(&server, &dir, &host);
     Ok(())
 }
 
-fn run_locked(server: &Server, env: Env, dir: &Path, host: &str) {
+fn run_locked(server: &Server, dir: &Path, host: &str) {
     LOCKABLE.with(|l| l.set(true));
     loop {
         let Ok(mut req) = server.recv() else { return };
-        let (ctx, mut secrets) = match unlock(&mut req, env, dir, host) {
+        let (ctx, mut secrets) = match unlock(&mut req, dir, host) {
             Ok(unlocked) => unlocked,
             Err(page) => {
                 let _ = req.respond(page);
@@ -1383,20 +1455,14 @@ fn run_locked(server: &Server, env: Env, dir: &Path, host: &str) {
                 continue;
             }
         };
-        drop(ctx); // the passphrase is not kept; the secrets hold the key
+        // neither the passphrase nor the secrets are kept: the open database holds its key
+        drop(ctx);
+        drop(secrets);
         let ctx = Ctx {
-            env,
             dir: dir.to_path_buf(),
             pass: Pass::Ask,
         };
-        let mut app = App::new(
-            &ctx,
-            &mut secrets,
-            &mut db,
-            None,
-            host.to_string(),
-            hex(&random::<24>()),
-        );
+        let mut app = App::new(&ctx, &mut db, host.to_string(), hex(&random::<24>()));
         let _ = req.respond(app.enter());
         while !app.locked {
             let Ok(req) = server.recv() else { return };
@@ -1405,17 +1471,10 @@ fn run_locked(server: &Server, env: Env, dir: &Path, host: &str) {
     }
 }
 
-pub fn serve(
-    ctx: &Ctx,
-    secrets: &mut Secrets,
-    db: &mut Database,
-    path: &str,
-    update_item: Option<String>,
-    open: bool,
-) -> Result<(), String> {
+pub fn serve(ctx: &Ctx, db: &mut Database, open: bool) -> Result<(), String> {
     let (server, host) = listen()?;
-    let mut app = App::new(ctx, secrets, db, update_item, host, hex(&random::<24>()));
-    let url = format!("http://{}{path}?t={}", app.host, app.token);
+    let mut app = App::new(ctx, db, host, hex(&random::<24>()));
+    let url = format!("http://{}/?t={}", app.host, app.token);
     eprintln!("girfan: open {url}\n(only this computer can reach it; press Ctrl-C here to stop)");
     if open {
         open_browser(&url);
@@ -1445,7 +1504,7 @@ mod tests {
     #[test]
     fn access_checks_escaping_and_search() {
         let t = TempDir::new();
-        let ctx = t.ctx(Env::Sandbox, "");
+        let ctx = t.ctx("correct horse battery staple");
         let mut secrets = Secrets::load(&ctx).unwrap();
         let mut db = Database::open(&ctx, &mut secrets).unwrap();
         fill(&mut db);
@@ -1458,7 +1517,7 @@ mod tests {
         let cookie = format!("Cookie: girfan={token}\r\n");
         let post = |extra: &str| {
             format!(
-                "POST /sync HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 0\r\n{cookie}{extra}\r\n"
+                "POST /import HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 0\r\n{cookie}{extra}\r\n"
             )
         };
         let requests = [
@@ -1469,17 +1528,11 @@ mod tests {
             post(""),
             post("Origin: http://evil.example\r\n"),
             get("/tx?q=rent", &cookie),
+            get("/recurring", &cookie),
         ];
         let answers: Vec<String> = std::thread::scope(|s| {
             s.spawn(|| {
-                let mut app = App::new(
-                    &ctx,
-                    &mut secrets,
-                    &mut db,
-                    None,
-                    addr.clone(),
-                    token.clone(),
-                );
+                let mut app = App::new(&ctx, &mut db, addr.clone(), token.clone());
                 for _ in 0..requests.len() {
                     app.handle(server.recv().unwrap());
                 }
@@ -1500,12 +1553,13 @@ mod tests {
         );
         assert_eq!(status(6), "200");
         assert!(answers[6].contains("Rent") && !answers[6].contains("Groceries"));
+        assert!(answers[7].contains("No recurring charges found yet"));
     }
 
     #[test]
     fn upload_set_up_columns_and_history() {
         let t = TempDir::new();
-        let ctx = t.ctx(Env::Production, "correct horse battery staple");
+        let ctx = t.ctx("correct horse battery staple");
         let mut secrets = Secrets::load(&ctx).unwrap();
         let mut db = Database::open(&ctx, &mut secrets).unwrap();
         let server = Server::http("127.0.0.1:0").unwrap();
@@ -1527,14 +1581,7 @@ mod tests {
         );
         let answers: Vec<String> = std::thread::scope(|s| {
             s.spawn(|| {
-                let mut app = App::new(
-                    &ctx,
-                    &mut secrets,
-                    &mut db,
-                    None,
-                    addr.clone(),
-                    token.clone(),
-                );
+                let mut app = App::new(&ctx, &mut db, addr.clone(), token.clone());
                 for _ in 0..4 {
                     app.handle(server.recv().unwrap());
                 }
@@ -1615,7 +1662,7 @@ mod tests {
         let addr = server.server_addr().to_ip().unwrap().to_string();
         {
             let (dir, addr) = (dir.clone(), addr.clone());
-            std::thread::spawn(move || run_locked(&server, Env::Production, &dir, &addr));
+            std::thread::spawn(move || run_locked(&server, &dir, &addr));
         }
         let head = |cookie: &str| {
             format!("Host: {addr}\r\nConnection: close\r\nOrigin: http://{addr}\r\n{cookie}")
