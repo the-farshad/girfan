@@ -36,17 +36,19 @@ cp target/release/girfan ~/.local/bin/
 ### Docker
 
 ```sh
-mkdir -p data                                   # first, so the folder belongs to you
-docker compose build
-docker compose run --rm test                    # the tests (no network)
-docker compose run --rm --service-ports girfan  # the page: open the address it prints
+./start.sh                       # build and start girfan; it keeps running, also after a restart
 ```
 
-girfan asks for your passphrase each time it starts and does not store it; Ctrl-C stops it.
+The first build takes a few minutes; later ones, after `git pull`, take seconds. Then open <http://127.0.0.1:8080> on that computer. The first time, choose a passphrase there
+(at least 12 characters, typed twice); later, type it to unlock your data. The passphrase is
+not stored: after a restart, girfan is locked until you type it again, and Lock on the page
+locks it at once. `docker compose down` stops girfan.
+
 The page is published on that computer's 127.0.0.1:8080 only. The encrypted data and the
-inbox are in `./data/girfan/`. Other commands work the same way, such as
-`docker compose run --rm girfan dash`. If `id -u` is not 1000, set `GIRFAN_UID` and
-`GIRFAN_GID` in a `.env` file; `GIRFAN_DATA` and `GIRFAN_PORT` change the folder and the port.
+inbox are in `./data/girfan/`; files put in the inbox are read when you open the page. Other
+commands work too, such as `docker compose run --rm girfan dash`, and
+`docker compose run --rm test` runs the tests. `GIRFAN_DATA` and `GIRFAN_PORT` change the
+folder and the port.
 
 ## Use
 
@@ -59,6 +61,7 @@ girfan --sandbox keys          # client_id and Sandbox secret, from the Plaid da
 girfan --sandbox link --test   # link Plaid's test bank
 girfan --sandbox               # the dashboard
 girfan --sandbox web           # the dashboard in your browser
+girfan serve                   # the dashboard kept running, unlocked on the page
 
 girfan keys                    # client_id and Production secret
 girfan search chase            # is a bank supported? (uses none of your links)

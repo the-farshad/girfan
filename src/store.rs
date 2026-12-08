@@ -72,7 +72,6 @@ impl Env {
 pub enum Pass {
     Ask,
     File(PathBuf),
-    #[allow(dead_code)] // used by the tests
     Given(String),
 }
 
@@ -193,7 +192,9 @@ impl Secrets {
             return Err(format!("{} is not a girfan secrets file", path.display()));
         }
         let salt: [u8; 16] = blob[8..24].try_into().expect("16 bytes");
-        let mut tries: Vec<Option<String>> = vec![None, None, None];
+        // three tries when typed in a terminal; a given passphrase is right or not
+        let mut tries: Vec<Option<String>> =
+            vec![None; if matches!(ctx.pass, Pass::Ask) { 3 } else { 1 }];
         if ctx.env == Env::Sandbox {
             tries.insert(0, Some(String::new())); // Sandbox may have no passphrase
         }
@@ -219,6 +220,13 @@ impl Secrets {
             }
         }
         Err("could not unlock the secrets".into())
+    }
+
+    /// There are secrets for this environment already (a passphrase has been chosen).
+    pub fn exists(ctx: &Ctx) -> bool {
+        ctx.dir
+            .join(format!("secrets{}.enc", ctx.env.suffix()))
+            .exists()
     }
 
     pub fn where_(&self) -> String {

@@ -1,8 +1,10 @@
 # girfan with Docker Compose; see "Docker" in README.md.
 #
-#   docker compose run --rm --service-ports girfan        the dashboard in your browser
-#   docker compose run --rm girfan dash                   the dashboard in the terminal
-#   docker compose run --rm test                          the tests
+#   ./start.sh                            build and start girfan; it keeps running, also after a restart
+#   http://127.0.0.1:8080                 the dashboard: type your passphrase to unlock it
+#   docker compose down                   stop it
+#   docker compose run --rm girfan dash   the dashboard in the terminal
+#   docker compose run --rm test          the tests
 #
 # Settings, in the environment or a .env file next to this one:
 #   GIRFAN_DATA   folder for the encrypted data and the inbox (default ./data)
@@ -21,8 +23,11 @@ services:
       - "127.0.0.1:${GIRFAN_PORT:-8080}:${GIRFAN_PORT:-8080}"
     volumes:
       - "${GIRFAN_DATA:-./data}:/data"
+    restart: unless-stopped
     stdin_open: true
     tty: true
+    # a small init process, so Ctrl-C reaches girfan and stops it
+    init: true
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

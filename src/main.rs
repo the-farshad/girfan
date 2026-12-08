@@ -70,6 +70,9 @@ enum Cmd {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Keep the dashboard running for your browser, as on a server or in Docker: it stays
+    /// locked until you type your passphrase on the page
+    Serve,
     /// Show the dashboard in your browser
     Web {
         /// Print the address instead of opening a browser
@@ -152,6 +155,9 @@ fn run(cli: Cli) -> Result<(), String> {
         Env::Production
     };
     let ctx = Ctx::from_env(env);
+    if let Some(Cmd::Serve) = cli.cmd {
+        return web::serve_locked(env, ctx.dir);
+    }
     let mut secrets = Secrets::load(&ctx)?;
     let cmd = cli.cmd.unwrap_or(Cmd::Dash);
 
@@ -212,8 +218,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     .filter(|d| *d > 0)
                     .map(|d| (today - Duration::days(d)).to_string()),
                 account,
-                min_amount: None,
                 limit,
+                ..Filter::default()
             };
             let rows = report::transactions(&db.conn, &filter).map_err(sql)?;
             println!(
@@ -221,6 +227,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 tui::transaction_lines(&rows, &style, tui::width()).join("\n")
             );
         }
+        Cmd::Serve => unreachable!("handled before the secrets are opened"),
         Cmd::Web { no_browser } => web::serve(&ctx, &mut secrets, &mut db, "/", None, !no_browser)?,
         Cmd::Link {
             update,

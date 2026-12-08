@@ -37,7 +37,7 @@ pub enum Outcome {
 /// The category and detail a statement row gets from its description alone: rows that are not
 /// spending (card payments, transfers between your own accounts) or that are income. AMOUNT is
 /// positive for money going out; CARD is true on a credit card. None leaves the row to the
-/// bank's category, if any, and counts it as spending (or a refund, when money comes in).
+/// bank's category, if any, and counts it as spending (or a refund, on a card).
 pub fn classify(
     description: &str,
     amount: f64,
@@ -48,8 +48,35 @@ pub fn classify(
         // money coming in to a card that says "payment" is you paying the card
         return (amount < 0.0 && d.contains("payment")).then_some(("LOAN_PAYMENTS", CARD_PAYMENT));
     }
-    // TODO: rules for bank accounts (checking, savings).
-    None
+    let has = |words: &[&str]| words.iter().any(|w| d.contains(w));
+    // moving money between your own accounts is neither spending nor income
+    if has(&["transfer", "xfer"]) {
+        return Some(if amount > 0.0 {
+            ("TRANSFER_OUT", "TRANSFER_OUT_ACCOUNT_TRANSFER")
+        } else {
+            ("TRANSFER_IN", "TRANSFER_IN_ACCOUNT_TRANSFER")
+        });
+    }
+    // paying a card from the bank: the card's purchases already count as spending
+    let paying = has(&["payment", "pmt", "autopay", "epay"]);
+    let card_words = [
+        "card",
+        "credit",
+        "amex",
+        "american express",
+        "discover",
+        "capital one",
+        "chase",
+        "citi",
+        "barclays",
+        "synchrony",
+        "gsbank",
+    ];
+    if amount > 0.0 && paying && has(&card_words) {
+        return Some(("LOAN_PAYMENTS", CARD_PAYMENT));
+    }
+    // any other money coming in to a bank account: pay, interest, refunds
+    (amount < 0.0).then_some(("INCOME", "INCOME_OTHER_INCOME"))
 }
 
 /// The category for a bank's own category name, such as "Restaurants" or "Gas/Automotive".
@@ -424,6 +451,18 @@ mod tests {
             statement(&mut db, "c.pdf", b"%PDF-1.7", &Target::Auto, None),
             Err(e) if e.contains("PDF")
         ));
+    }
+
+    #[test]
+    fn bank_rows_are_told_apart() {
+        let k = |d: &str, a: f64| classify(d, a, false).map(|r| r.0);
+        assert_eq!(k("PAYROLL SAMPLE EMPLOYER", -2000.0), Some("INCOME"));
+        assert_eq!(k("TRANSFER TO SAVINGS", 300.0), Some("TRANSFER_OUT"));
+        assert_eq!(k("ONLINE XFER FROM SAVINGS", -300.0), Some("TRANSFER_IN"));
+        assert_eq!(k("CARD ONE ONLINE PAYMENT", 650.0), Some("LOAN_PAYMENTS"));
+        assert_eq!(k("CITY WATER PAYMENT", 40.0), None); // a bill is spending
+        assert_eq!(k("CORNER MARKET", 25.0), None);
+        assert_eq!(classify("CORNER MARKET", -5.0, true), None); // a refund on a card
     }
 
     #[test]

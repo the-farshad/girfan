@@ -383,6 +383,9 @@ pub struct Filter {
     pub text: Option<String>,
     pub since: Option<String>,
     pub account: Option<String>,
+    pub account_id: Option<String>,
+    /// As stored, such as FOOD_AND_DRINK, or UNCATEGORIZED.
+    pub category: Option<String>,
     pub min_amount: Option<f64>,
     pub limit: usize,
 }
@@ -419,6 +422,14 @@ pub fn transactions(c: &Connection, f: &Filter) -> R<Vec<Tx>> {
             Box::new(format!("%{acct}%")),
             Box::new(acct.to_string()),
         ]);
+    }
+    if let Some(id) = &f.account_id {
+        sql += " AND t.account_id = ?";
+        args.push(Box::new(id.clone()));
+    }
+    if let Some(cat) = &f.category {
+        sql += " AND COALESCE(t.category, 'UNCATEGORIZED') = ?";
+        args.push(Box::new(cat.clone()));
     }
     if let Some(min) = f.min_amount {
         sql += " AND t.amount >= ?";
@@ -535,6 +546,15 @@ pub fn walmart_orders(c: &Connection, limit: usize) -> R<Vec<Order>> {
             status: r.get(6)?,
         })
     })?;
+    rows.collect()
+}
+
+/// The categories the transactions have, UNCATEGORIZED for none.
+pub fn category_keys(c: &Connection) -> R<Vec<String>> {
+    let mut st = c.prepare(
+        "SELECT DISTINCT COALESCE(category, 'UNCATEGORIZED') FROM transactions ORDER BY 1",
+    )?;
+    let rows = st.query_map([], |r| r.get(0))?;
     rows.collect()
 }
 
