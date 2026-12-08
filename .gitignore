@@ -14,3 +14,4 @@
 *.pdf
 .env
 .env.*
+/data/

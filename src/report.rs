@@ -443,6 +443,101 @@ pub fn transactions(c: &Connection, f: &Filter) -> R<Vec<Tx>> {
     rows.collect()
 }
 
+pub struct Import {
+    pub imported: String,
+    pub file: String,
+    pub account: String,
+    pub format: String,
+    pub rows: i64,
+    pub added: i64,
+    pub first: Option<String>,
+    pub last: Option<String>,
+}
+
+/// The latest LIMIT imports of statement files, newest first.
+pub fn imports(c: &Connection, limit: usize) -> R<Vec<Import>> {
+    let mut st = c.prepare(
+        "SELECT i.imported, i.file, COALESCE(a.name, ''), i.format, i.rows, i.added, i.first_date, i.last_date \
+         FROM imports i LEFT JOIN accounts a USING (account_id) ORDER BY i.id DESC LIMIT ?1",
+    )?;
+    let rows = st.query_map([limit as i64], |r| {
+        Ok(Import {
+            imported: r.get(0)?,
+            file: r.get(1)?,
+            account: r.get(2)?,
+            format: r.get(3)?,
+            rows: r.get(4)?,
+            added: r.get(5)?,
+            first: r.get(6)?,
+            last: r.get(7)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Walmart items that were not canceled or returned.
+const KEPT: &str = "COALESCE(status, '') NOT LIKE '%cancel%' AND COALESCE(status, '') NOT LIKE '%return%' \
+                    AND COALESCE(status, '') NOT LIKE '%refund%'";
+
+/// Walmart since SINCE: (orders, their totals, savings, fees, tips).
+pub fn walmart_totals(c: &Connection, since: &str) -> R<(i64, f64, f64, f64, f64)> {
+    c.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(total), 0), COALESCE(SUM(savings), 0), COALESCE(SUM(fees), 0), \
+         COALESCE(SUM(tip), 0) FROM orders WHERE date >= ?1",
+        [since],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
+}
+
+/// Walmart items since SINCE grouped by BY ("category" or "name"): (group, quantity, spent),
+/// most spent first.
+pub fn walmart_by(
+    c: &Connection,
+    by: &str,
+    since: &str,
+    limit: usize,
+) -> R<Vec<(String, f64, f64)>> {
+    let group = if by == "name" { "name" } else { "category" };
+    let mut st = c.prepare(&format!(
+        "SELECT COALESCE(NULLIF({group}, ''), 'Other'), SUM(quantity), SUM(price) FROM order_items \
+         WHERE date >= ?1 AND {KEPT} GROUP BY 1 ORDER BY 3 DESC LIMIT ?2"
+    ))?;
+    let rows = st.query_map(rusqlite::params![since, limit as i64], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })?;
+    rows.collect()
+}
+
+pub struct Order {
+    pub date: String,
+    pub id: String,
+    pub kind: Option<String>,
+    pub items: i64,
+    pub total: Option<f64>,
+    pub payment: Option<String>,
+    pub status: Option<String>,
+}
+
+/// The latest LIMIT Walmart orders.
+pub fn walmart_orders(c: &Connection, limit: usize) -> R<Vec<Order>> {
+    let mut st = c.prepare(
+        "SELECT o.date, o.order_id, o.type, (SELECT COUNT(*) FROM order_items i WHERE i.order_id = o.order_id), \
+         o.total, o.payment, o.status FROM orders o ORDER BY o.date DESC LIMIT ?1",
+    )?;
+    let rows = st.query_map([limit as i64], |r| {
+        Ok(Order {
+            date: r.get(0)?,
+            id: r.get(1)?,
+            kind: r.get(2)?,
+            items: r.get(3)?,
+            total: r.get(4)?,
+            payment: r.get(5)?,
+            status: r.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
 /// (latest sync time, number of linked banks).
 pub fn last_sync(c: &Connection) -> R<(Option<String>, i64)> {
     c.query_row("SELECT MAX(synced), COUNT(*) FROM items", [], |r| {

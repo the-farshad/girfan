@@ -1,11 +1,14 @@
 //! girfan: your bank accounts, cards and spending, kept on your own computer.
 
+mod csv;
+mod import;
 mod ofx;
 mod plaid;
 mod report;
 mod store;
 mod tui;
 mod util;
+mod walmart;
 mod web;
 
 use chrono::{Duration, Local};
@@ -73,11 +76,12 @@ enum Cmd {
         #[arg(long)]
         no_browser: bool,
     },
-    /// Import OFX or QFX statements (such as Apple Card's export)
+    /// Import statement files: OFX, QFX or QBO (such as Apple Card's export), or CSV
     Import {
         #[arg(required = true)]
         files: Vec<PathBuf>,
-        /// Account name to show (default: taken from the file)
+        /// For OFX, QFX and QBO, the account name to show (default: taken from the file); for
+        /// CSV, an account girfan already has (default: the one used for the same columns last)
         #[arg(long)]
         name: Option<String>,
     },
@@ -185,6 +189,9 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     let mut db = Database::open(&ctx, &mut secrets)?;
+    for m in import::inbox(&ctx, &mut db) {
+        eprintln!("girfan: {m}");
+    }
     let today = Local::now().date_naive();
     let style = tui::Style::new(std::io::stdout().is_terminal());
     let mut log = |m: String| eprintln!("{m}");
@@ -237,12 +244,20 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::Sync => Plaid::new(env, &secrets)?.sync(&mut db, &secrets, &mut log)?,
         Cmd::Import { files, name } => {
+            let target = name.map_or(import::Target::Auto, import::Target::Named);
             for f in files {
-                let (shown, new, total) = ofx::import_file(&mut db, &f, name.as_deref())?;
-                eprintln!(
-                    "girfan: {shown}: {new} new of {total} transactions in {}",
-                    f.display()
-                );
+                let data = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+                let file = f
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match import::statement(&mut db, &file, &data, &target, None)? {
+                    import::Outcome::Done(m) => eprintln!("girfan: {m}"),
+                    import::Outcome::Setup => eprintln!(
+                        "girfan: {file}: new CSV columns; add one such file on the Import page of girfan web, \
+                         and this command reads the rest"
+                    ),
+                }
             }
         }
         Cmd::Banks => {

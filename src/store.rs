@@ -30,6 +30,15 @@ CREATE TABLE IF NOT EXISTS cards (
   minimum_payment REAL, due_date TEXT, last_payment REAL, last_payment_date TEXT,
   overdue INTEGER, updated TEXT);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS imports (
+  id INTEGER PRIMARY KEY, imported TEXT, file TEXT, account_id TEXT, format TEXT,
+  rows INTEGER, added INTEGER, first_date TEXT, last_date TEXT);
+CREATE TABLE IF NOT EXISTS orders (
+  order_id TEXT PRIMARY KEY, date TEXT, type TEXT, status TEXT, store TEXT, fulfillment TEXT,
+  subtotal REAL, savings REAL, fees REAL, tax REAL, tip REAL, refund REAL, total REAL, payment TEXT);
+CREATE TABLE IF NOT EXISTS order_items (
+  item_key TEXT PRIMARY KEY, order_id TEXT, date TEXT, name TEXT, quantity REAL, price REAL,
+  savings REAL, category TEXT, budget TEXT, status TEXT);
 CREATE INDEX IF NOT EXISTS transactions_date ON transactions (date);
 ";
 

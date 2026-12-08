@@ -4,6 +4,7 @@
 //! stored the way Plaid gives them, positive for money going out, so OFX amounts (negative for
 //! money going out) change sign.
 
+use crate::import::{classify, record};
 use crate::plaid::now;
 use crate::store::Database;
 use crate::util::digest;
@@ -102,22 +103,20 @@ pub fn parse(text: &str) -> Statement {
     }
 }
 
-/// Adds an OFX statement to the database: (account name, new transactions, transactions).
-pub fn import_file(
+/// Adds the OFX statement TEXT, from FILE, to the database: (account name, new transactions,
+/// transactions).
+pub fn import(
     db: &mut Database,
-    path: &Path,
+    file: &str,
+    text: &str,
     name: Option<&str>,
 ) -> Result<(String, usize, usize), String> {
-    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let st = parse(&String::from_utf8_lossy(&raw));
+    let st = parse(text);
     if st.txns.is_empty() && st.balance.is_none() {
-        return Err(format!(
-            "{}: no OFX transactions or balance found",
-            path.display()
-        ));
+        return Err(format!("{file}: no OFX transactions or balance found"));
     }
     let account_id = format!("ofx:{}", digest(&format!("{}|{}", st.org, st.account), 16));
-    let stem = path
+    let stem = Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -141,14 +140,20 @@ pub fn import_file(
             .map_err(|e| e.to_string())?;
         let mut added = 0;
         for t in &st.txns {
-            let card_payment = st.card && t.amount < 0.0 && (t.kind.contains("PAYMENT") || t.name.to_lowercase().contains("payment"));
-            let (category, detail) = if card_payment { (Some("LOAN_PAYMENTS"), Some(crate::report::CARD_PAYMENT)) } else { (None, None) };
+            let rule = if st.card && t.amount < 0.0 && t.kind.contains("PAYMENT") {
+                Some(("LOAN_PAYMENTS", crate::report::CARD_PAYMENT))
+            } else {
+                classify(&t.name, t.amount, st.card)
+            };
+            let (category, detail) = (rule.map(|r| r.0), rule.map(|r| r.1));
             added += c.execute("INSERT OR IGNORE INTO transactions (transaction_id, account_id, date, name, amount, category, \
                                 detail, pending) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
                                params![format!("ofx:{}", digest(&format!("{account_id}|{}", t.fitid), 20)), account_id, t.date,
                                        t.name, t.amount, category, detail])
                 .map_err(|e| e.to_string())?;
         }
+        let dates: Vec<&str> = st.txns.iter().map(|t| t.date.as_str()).collect();
+        record(c, file, &account_id, "OFX", &dates, added)?;
         Ok((shown, added, st.txns.len()))
     })
 }
@@ -199,14 +204,12 @@ DATA:OFXSGML
         let t = TempDir::new();
         let ctx = t.ctx(Env::Production, "correct horse battery staple");
         let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
-        let file = t.0.join("apple.ofx");
-        std::fs::write(&file, CARD_OFX).unwrap();
         assert_eq!(
-            import_file(&mut db, &file, None).unwrap(),
+            import(&mut db, "apple.ofx", CARD_OFX, None).unwrap(),
             ("Apple Card".into(), 2, 2)
         );
         assert_eq!(
-            import_file(&mut db, &file, None).unwrap(),
+            import(&mut db, "apple.ofx", CARD_OFX, None).unwrap(),
             ("Apple Card".into(), 0, 2)
         );
         let detail: String = db

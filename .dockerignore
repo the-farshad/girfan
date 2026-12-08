@@ -1,0 +1,5 @@
+# Only Cargo.toml, Cargo.lock and src/ are needed; keep data and statements out of the image
+*
+!Cargo.toml
+!Cargo.lock
+!src/

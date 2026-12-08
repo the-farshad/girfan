@@ -1,0 +1,37 @@
+# girfan with Docker Compose; see "Docker" in README.md.
+#
+#   docker compose run --rm --service-ports girfan        the dashboard in your browser
+#   docker compose run --rm girfan dash                   the dashboard in the terminal
+#   docker compose run --rm test                          the tests
+#
+# Settings, in the environment or a .env file next to this one:
+#   GIRFAN_DATA   folder for the encrypted data and the inbox (default ./data)
+#   GIRFAN_PORT   port of the page on this computer's 127.0.0.1 (default 8080)
+#   GIRFAN_UID, GIRFAN_GID   your user and group ids, from `id -u` and `id -g` (default 1000)
+
+services:
+  girfan:
+    build: .
+    image: girfan
+    user: "${GIRFAN_UID:-1000}:${GIRFAN_GID:-1000}"
+    environment:
+      GIRFAN_LISTEN: "0.0.0.0:${GIRFAN_PORT:-8080}"
+    ports:
+      # this computer only; the page refuses any address but 127.0.0.1
+      - "127.0.0.1:${GIRFAN_PORT:-8080}:${GIRFAN_PORT:-8080}"
+    volumes:
+      - "${GIRFAN_DATA:-./data}:/data"
+    stdin_open: true
+    tty: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  test:
+    profiles: [test]
+    build:
+      context: .
+      target: build
+    image: girfan-test
+    network_mode: none
+    command: ["cargo", "test", "--locked", "--offline"]
