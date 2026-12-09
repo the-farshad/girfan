@@ -12,7 +12,8 @@ disk. It has a dashboard in the terminal and the same dashboard as a local web p
 - Recurring charges: subscriptions and bills, what they cost a month and a year, when each
   comes next, and which have stopped
 - Transactions across all accounts, by month, with search
-- Walmart orders by category and item
+- Walmart orders: by category, item and store, what each thing cost every time you bought
+  it, how prices changed, and the card charge that paid for each order
 - Balances and net worth, where the statement files give balances (OFX, QFX and QBO do)
 - Alerts: large charges, and subscriptions whose price went up
 
@@ -71,16 +72,20 @@ girfan web                     # the dashboard in your browser
 girfan serve                   # the dashboard kept running, unlocked on the page
 ```
 
-Other commands: `tx` (search transactions), `banks` (your accounts), and `set big-charge` /
-`set due-days` for the alerts. Run `girfan help` for details.
+Other commands: `tx` (search transactions), `banks` (your accounts), `set big-charge` /
+`set due-days` for the alerts, and `check` and `pdf-layout` (see Checking files below). Run `girfan help` for details. The Settings page of the web
+dashboard sets the alerts too, whether each account is a bank account or a credit card, and
+the theme of the pages: Denim, Sage, Night, Plum or Ocean, or Automatic (Denim, or Night when
+your device is set to dark).
 
 ## Statement files
 
-girfan reads the statement files banks let you download: OFX, QFX and QBO
-(such as Apple Card's export from the Wallet app) and CSV. Prefer OFX, QFX or QBO where your
+girfan reads the statement files banks let you download: OFX, QFX and QBO (such as Apple
+Card's export from the Wallet app), CSV, spreadsheets (xlsx, xls and ods: each sheet with a line
+of columns is read as a CSV file would be), and PDF statements. Prefer OFX, QFX or QBO where your
 bank offers them: they name the account and give each transaction an id, so files that
-overlap add nothing twice. CSV files carry no ids; girfan tells their transactions apart by
-date, amount and description.
+overlap add nothing twice. CSV files and PDF statements carry no ids; girfan tells their
+transactions apart by date, amount and description.
 
 - **Import page:** `girfan web`, then Import, and choose files. The first CSV file with new
   columns shows its first lines and asks which column is the date, description, amount, and
@@ -97,9 +102,73 @@ time; and, for the card exports girfan knows by their columns, the account named
 card, or a new account for it. When none of these tells, the Import page asks. Choosing an
 account on the Import page sends the files there instead.
 - **Walmart:** the order and item CSV files of Walmart's data export are known by their
-  columns. The Walmart page shows what you bought, by category and item; it adds nothing to
-  your spending, since your card statements already hold those charges. Names, addresses,
-  delivery notes, tracking numbers and receipt barcodes are not read.
+  columns, and so is the file Walmart lets you download for each order (xlsx: its items, then
+  its details). An order's own file adds its items, and the order itself when the orders export
+  does not have it. The Walmart page shows what you bought, by month, category, item and store; it adds
+  nothing to your spending, since your card statements already hold those charges. Names,
+  addresses, delivery notes, tracking numbers and receipt barcodes are not read.
+  - Each category and store opens the page for it alone, over 12 months, 2 years or all
+    the time, against the same span before.
+  - Each item opens its own page: its price each time you bought it, what it cost each
+    month against the same month a year before, and every purchase.
+  - Each item has a category: the one Walmart's file gives, or else the one the words in its
+    name tell ("eggs" and "milk" are Food, "detergent" Household, "shampoo" Personal care),
+    or Other when no word tells. On the item's page you can choose another category; it
+    holds for every purchase of that item, earlier and later.
+  - "Prices you paid" compares, each month, what you paid for things you had bought
+    before with the first price you paid for them.
+  - Each order opens its items, what its total is made of, and the card charge that paid
+    for it: a Walmart charge of the same amount from 3 days before the order to 10 days
+    after, or, for an order paid in parts, of each card's part. Walmart charges on the
+    transaction lists link back to their order.
+
+**PDF statements.** For banks and cards that offer only PDF statements, girfan reads the text
+of the PDF with `pdftotext` (from Poppler, the `poppler-utils` package; the Docker image has
+it), through a pipe, so the statement is not written to disk. In the text it finds the
+statement period, the account's last four digits, the opening and closing balances, and each
+line with a date, a description and an amount. Whether an amount is money in or out comes from
+its column (Deposits, Withdrawals), else its sign, else its section (Payments and credits,
+Purchases). The lines are then added up and checked against the opening and closing balances.
+A statement that holds several accounts, such as a credit union's savings and checking, each
+under a heading with its id and with its own balances, is read as one part per account: the
+lines of each are checked against its own balances and go to their own account.
+
+A statement whose lines add up goes in by itself when girfan knows its account: by its name in
+the file's name or first lines, or by its last digits. Otherwise the Import page shows what
+girfan read, for checking, and asks for the account; its last digits are kept, so the next
+statements of the account go in by themselves. For a statement that holds several accounts,
+the Import page asks for the account of each, once; the next statements of the same accounts
+go in by themselves. Scanned statements (pictures of the pages, without text) cannot be read.
+
+When the files of an import are all in, girfan says where an account has no lines for more
+than five weeks between files: a file for those weeks may be missing. Files can come in any
+order; a gap that another of them fills is not reported.
+
+**Checking files without showing them.** `girfan check FILE...` (or a folder) reads files as
+an import would, into a database in memory that is not kept, and reports what girfan made of
+each, without any of what it holds:
+
+- its kind and how girfan knew it, the account it would go to and why, how many lines it read
+  and why it left any out, the months they cover, and counts of money in and out, card
+  payments, transfers, income and lines without a category;
+- its columns and first lines, and for new columns girfan's guess of which is which; for a
+  PDF statement, whether each part was found and whether its lines add up to its balances,
+  with its whole layout when they do not, and the lines with an amount the size of the gap;
+- for a PDF statement the Import page would ask about, what then goes in when answered there
+  with a new account, so the report shows how many files would need you;
+- across the files, each account, the months without any line, the gaps between files, and
+  how many Walmart orders found the card charge that paid them.
+
+Descriptions, names, amounts and dates are not shown: anything quoted from a file has its
+letters as x and its digits as 9, but for the words statements use for columns and balances,
+and month names. It needs no passphrase, writes nothing, and with Docker runs as:
+
+```sh
+docker compose run --rm -v /path/to/statements:/check:ro girfan check /check
+```
+
+Its report can be shared to get a file girfan misreads fixed. `girfan pdf-layout FILE` prints
+the same for PDF statements alone, with the layout of each.
 
 Uploaded files are held in memory only until they are read. The Import page lists every file
 imported, with its account, period and number of new transactions.
@@ -114,8 +183,9 @@ yearly or half-yearly one. Weekly and two-weekly charges must also cost about th
 time, so groceries are not taken for a subscription. A payee that bills several plans, such
 as an app store, is split by amount.
 
-For each one the page shows the next date, the amount (an average for bills that vary), and
-the cost in a year. A charge missing from the newer statements of its account is listed as no
+For each one the page shows the next date, the amount (an average for bills that vary), the
+cost in a year, and the last change of price in a year. A timeline shows the charges of the
+next 30 days. A charge missing from the newer statements of its account is listed as no
 longer charged. The overview shows what comes up in the next 30 days; a bill of about its usual
 amount is not reported as a large charge, and a subscription whose price went up is.
 
@@ -131,7 +201,8 @@ can unlock your secrets.
 cargo test
 ```
 
-The tests need no network.
+The tests need no network. On GitHub, each push runs the formatting check, the lints
+(`cargo clippy`) and the tests.
 
 ## License
 

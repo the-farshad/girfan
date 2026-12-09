@@ -4,6 +4,8 @@
 #   http://127.0.0.1:8080                 the dashboard: type your passphrase to unlock it
 #   docker compose down                   stop it
 #   docker compose run --rm girfan dash   the dashboard in the terminal
+#   docker compose run --rm -v /path/to/statements:/check:ro girfan check /check
+#                                         how girfan reads those files, without what is in them
 #   docker compose run --rm test          the tests
 #
 # Settings, in the environment or a .env file next to this one:

@@ -259,10 +259,25 @@ pub fn alerts(c: &Connection, today: NaiveDate) -> R<Vec<(Level, String)>> {
             ));
         }
     }
+    for k in coverage(c, today)? {
+        if k.late
+            && let Some(last) = k.last
+        {
+            out.push((
+                Level::Yellow,
+                format!(
+                    "{}: its newest transaction is from {}; import a newer file",
+                    k.name,
+                    last.format("%b %-d")
+                ),
+            ));
+        }
+    }
     for r in regular {
-        if let Some(was) = r
-            .was
-            .filter(|w| r.active && r.amount > *w && (today - r.last).num_days() <= 45)
+        if let (Some(was), Some(changed)) = (r.was, r.changed)
+            && r.active
+            && r.amount > was
+            && (today - changed).num_days() <= 45
         {
             out.push((
                 Level::Yellow,
@@ -341,6 +356,309 @@ pub fn income(c: &Connection, month: &str) -> R<f64> {
     )
 }
 
+/// For each of the last N months ("2026-11"): money that came in (income) and spending.
+pub fn cash_flow(c: &Connection, today: NaiveDate, n: usize) -> R<Vec<(String, f64, f64)>> {
+    let spent = months(c, today, n)?;
+    let mut out = vec![];
+    for (m, s) in spent {
+        let i = income(c, &m)?;
+        out.push((m, i, s));
+    }
+    Ok(out)
+}
+
+/// A name and a value for each month.
+pub type Named = (String, Vec<f64>);
+
+/// Spending in each of the last N months by category: the TOP categories that cost most over
+/// those months, and "Other" for the rest. (month keys, [(category label, amount per month)]).
+pub fn category_months(
+    c: &Connection,
+    today: NaiveDate,
+    n: usize,
+    top: usize,
+) -> R<(Vec<String>, Vec<Named>)> {
+    let keys = month_keys(today, n);
+    let mut st = c.prepare(
+        "SELECT substr(date, 1, 7), COALESCE(category, 'UNCATEGORIZED'), category, detail, SUM(amount) \
+         FROM transactions WHERE date >= ?1 GROUP BY 1, 2, 3, 4",
+    )?;
+    let rows = st.query_map([format!("{}-01", keys[0])], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, f64>(4)?,
+        ))
+    })?;
+    let mut by: std::collections::HashMap<String, Vec<f64>> = Default::default();
+    for row in rows {
+        let (m, key, category, detail, sum) = row?;
+        if !is_spending(category.as_deref(), detail.as_deref()) {
+            continue;
+        }
+        if let Some(i) = keys.iter().position(|k| *k == m) {
+            by.entry(label(Some(&key))).or_insert_with(|| vec![0.0; n])[i] += sum;
+        }
+    }
+    let mut all: Vec<Named> = by.into_iter().collect();
+    all.sort_by(|a, b| b.1.iter().sum::<f64>().total_cmp(&a.1.iter().sum::<f64>()));
+    let mut out: Vec<Named> = vec![];
+    let mut other = vec![0.0; n];
+    for (i, (name, values)) in all.into_iter().enumerate() {
+        if i < top && values.iter().sum::<f64>() > 0.0 {
+            out.push((name, values));
+        } else {
+            for (o, v) in other.iter_mut().zip(values) {
+                *o += v;
+            }
+        }
+    }
+    if other.iter().any(|v| *v > 0.005) {
+        out.push(("Other".into(), other));
+    }
+    Ok((keys, out))
+}
+
+/// Who got the most from FROM to TO: (name as last seen, payee words, spent, charges), most
+/// first.
+pub fn top_payees(
+    c: &Connection,
+    from: &str,
+    to: &str,
+    limit: usize,
+) -> R<Vec<(String, String, f64, i64)>> {
+    let mut st = c.prepare(
+        "SELECT COALESCE(NULLIF(merchant, ''), name), amount, category, detail FROM transactions \
+         WHERE date >= ?1 AND date <= ?2 ORDER BY date, rowid",
+    )?;
+    let rows = st.query_map([from, to], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, f64>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut by: std::collections::HashMap<String, (String, f64, i64)> = Default::default();
+    for row in rows {
+        let (name, amount, category, detail) = row?;
+        let Some(name) = name else { continue };
+        if !is_spending(category.as_deref(), detail.as_deref()) {
+            continue;
+        }
+        let words = payee(&name);
+        if words.is_empty() {
+            continue;
+        }
+        let e = by.entry(words).or_insert((name.clone(), 0.0, 0));
+        e.0 = name;
+        e.1 += amount;
+        if amount > 0.0 {
+            e.2 += 1;
+        }
+    }
+    let mut out: Vec<(String, String, f64, i64)> = by
+        .into_iter()
+        .map(|(w, (n, v, k))| (n, w, v, k))
+        .filter(|r| r.2 > 0.005)
+        .collect();
+    out.sort_by(|a, b| b.2.total_cmp(&a.2));
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// A payee: who received money from your accounts.
+pub struct Payee {
+    /// As the latest transaction names it.
+    pub name: String,
+    pub words: String,
+    pub spent: f64,
+    pub charges: i64,
+    pub last: String,
+    /// What went to it in each of the months of `months()` of the same call.
+    pub monthly: Vec<f64>,
+    /// The category most of its transactions have.
+    pub category: Option<String>,
+}
+
+/// Every payee money went to since the first of the last N months, most first, with what went
+/// to it each month.
+pub fn payees(c: &Connection, today: NaiveDate, n: usize) -> R<(Vec<String>, Vec<Payee>)> {
+    let keys = month_keys(today, n);
+    let mut st = c.prepare(
+        "SELECT COALESCE(NULLIF(merchant, ''), name), amount, category, date FROM transactions \
+         WHERE date >= ?1 AND amount > 0 ORDER BY date, rowid",
+    )?;
+    let rows = st.query_map([format!("{}-01", keys[0])], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, f64>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut by: std::collections::HashMap<
+        String,
+        (Payee, std::collections::HashMap<Option<String>, i64>),
+    > = Default::default();
+    for row in rows {
+        let (name, amount, category, date) = row?;
+        let Some(name) = name else { continue };
+        let words = payee(&name);
+        if words.is_empty() {
+            continue;
+        }
+        let e = by.entry(words.clone()).or_insert_with(|| {
+            (
+                Payee {
+                    name: name.clone(),
+                    words,
+                    spent: 0.0,
+                    charges: 0,
+                    last: String::new(),
+                    monthly: vec![0.0; n],
+                    category: None,
+                },
+                Default::default(),
+            )
+        });
+        e.0.name = name;
+        e.0.spent += amount;
+        e.0.charges += 1;
+        e.0.last = date.clone();
+        if let Some(i) = keys.iter().position(|k| date.starts_with(k.as_str())) {
+            e.0.monthly[i] += amount;
+        }
+        *e.1.entry(category).or_insert(0) += 1;
+    }
+    let mut out: Vec<Payee> = by
+        .into_values()
+        .map(|(mut p, cats)| {
+            p.category = cats
+                .into_iter()
+                .max_by_key(|(_, n)| *n)
+                .and_then(|(k, _)| k);
+            p
+        })
+        .collect();
+    out.sort_by(|a, b| b.spent.total_cmp(&a.spent));
+    Ok((keys, out))
+}
+
+/// For each of the last N months: all money into and out of account ID (payments and transfers
+/// included, as its statements show them).
+pub fn account_flow(
+    c: &Connection,
+    id: &str,
+    today: NaiveDate,
+    n: usize,
+) -> R<Vec<(String, f64, f64)>> {
+    let keys = month_keys(today, n);
+    let mut st = c.prepare(
+        "SELECT substr(date, 1, 7), -SUM(CASE WHEN amount < 0 THEN amount ELSE 0 END), \
+         SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END) FROM transactions WHERE account_id = ?1 AND date >= ?2 \
+         GROUP BY 1",
+    )?;
+    let found: std::collections::HashMap<String, (f64, f64)> = st
+        .query_map(rusqlite::params![id, format!("{}-01", keys[0])], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+        })?
+        .collect::<R<_>>()?;
+    Ok(keys
+        .into_iter()
+        .map(|k| {
+            let (i, o) = found.get(&k).copied().unwrap_or((0.0, 0.0));
+            (k, i, o)
+        })
+        .collect())
+}
+
+/// Spending on each day since SINCE.
+pub fn daily(c: &Connection, since: &str) -> R<std::collections::HashMap<NaiveDate, f64>> {
+    let mut st = c.prepare(
+        "SELECT date, category, detail, SUM(amount) FROM transactions WHERE date >= ?1 GROUP BY 1, 2, 3",
+    )?;
+    let rows = st.query_map([since], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, f64>(3)?,
+        ))
+    })?;
+    let mut out: std::collections::HashMap<NaiveDate, f64> = Default::default();
+    for row in rows {
+        let (d, category, detail, v) = row?;
+        if let (true, Ok(d)) = (
+            is_spending(category.as_deref(), detail.as_deref()),
+            NaiveDate::parse_from_str(&d, "%Y-%m-%d"),
+        ) {
+            *out.entry(d).or_insert(0.0) += v;
+        }
+    }
+    for v in out.values_mut() {
+        *v = v.max(0.0);
+    }
+    Ok(out)
+}
+
+/// Spending so far, day by day: this month up to TODAY, and all of last month.
+pub fn pace(c: &Connection, today: NaiveDate) -> R<(Vec<f64>, Vec<f64>)> {
+    let first = today.with_day(1).expect("a first day");
+    let before = first
+        .checked_sub_months(chrono::Months::new(1))
+        .expect("a month before");
+    let days = daily(c, &before.to_string())?;
+    let run = |from: NaiveDate, to: NaiveDate| {
+        let mut total = 0.0;
+        let mut out = vec![];
+        let mut d = from;
+        while d <= to {
+            total += days.get(&d).copied().unwrap_or(0.0);
+            out.push(total);
+            d += Duration::days(1);
+        }
+        out
+    };
+    Ok((run(first, today), run(before, first - Duration::days(1))))
+}
+
+/// Spending from FROM to TO (dates, both included) by category as stored (UNCATEGORIZED for
+/// none), largest first; and the income of those days.
+pub fn between(c: &Connection, from: &str, to: &str) -> R<(Vec<(String, f64)>, f64)> {
+    let mut st = c.prepare(
+        "SELECT COALESCE(category, 'UNCATEGORIZED'), category, detail, SUM(amount) FROM transactions \
+         WHERE date >= ?1 AND date <= ?2 GROUP BY 1, 2, 3",
+    )?;
+    let rows = st.query_map([from, to], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, f64>(3)?,
+        ))
+    })?;
+    let mut out: Vec<(String, f64)> = vec![];
+    let mut income = 0.0;
+    for row in rows {
+        let (key, category, detail, sum) = row?;
+        if category.as_deref() == Some("INCOME") {
+            income -= sum;
+        }
+        if is_spending(category.as_deref(), detail.as_deref()) {
+            match out.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, v)) => *v += sum,
+                None => out.push((key, sum)),
+            }
+        }
+    }
+    out.retain(|(_, v)| v.abs() >= 0.005);
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Ok((out, income))
+}
+
 /// Spending by category in MONTH ("2026-11"), largest first.
 pub fn categories(c: &Connection, month: &str) -> R<Vec<(String, f64)>> {
     let mut out: Vec<(String, f64)> = vec![];
@@ -383,11 +701,18 @@ impl Tx {
 pub struct Filter {
     pub text: Option<String>,
     pub since: Option<String>,
+    /// The last date, when not today.
+    pub until: Option<String>,
     pub account: Option<String>,
     pub account_id: Option<String>,
     /// As stored, such as FOOD_AND_DRINK, or UNCATEGORIZED.
     pub category: Option<String>,
     pub min_amount: Option<f64>,
+    /// Only money going out (true) or coming in (false).
+    pub out: Option<bool>,
+    /// The size of the amount, whichever way it goes: at least, at most.
+    pub at_least: Option<f64>,
+    pub at_most: Option<f64>,
     pub limit: usize,
 }
 
@@ -416,6 +741,10 @@ pub fn transactions(c: &Connection, f: &Filter) -> R<Vec<Tx>> {
         sql += " AND t.date >= ?";
         args.push(Box::new(since.clone()));
     }
+    if let Some(until) = &f.until {
+        sql += " AND t.date <= ?";
+        args.push(Box::new(until.clone()));
+    }
     if let Some(acct) = f.account.as_deref().filter(|a| !a.trim().is_empty()) {
         sql += " AND (a.name LIKE ? OR a.institution LIKE ? OR a.mask = ?)";
         args.extend([
@@ -435,6 +764,19 @@ pub fn transactions(c: &Connection, f: &Filter) -> R<Vec<Tx>> {
     if let Some(min) = f.min_amount {
         sql += " AND t.amount >= ?";
         args.push(Box::new(min));
+    }
+    match f.out {
+        Some(true) => sql += " AND t.amount > 0",
+        Some(false) => sql += " AND t.amount < 0",
+        None => {}
+    }
+    if let Some(v) = f.at_least {
+        sql += " AND abs(t.amount) >= ?";
+        args.push(Box::new(v));
+    }
+    if let Some(v) = f.at_most {
+        sql += " AND abs(t.amount) <= ?";
+        args.push(Box::new(v));
     }
     sql += " ORDER BY t.date DESC, t.rowid DESC LIMIT ?";
     args.push(Box::new(f.limit as i64));
@@ -456,6 +798,7 @@ pub fn transactions(c: &Connection, f: &Filter) -> R<Vec<Tx>> {
 }
 
 pub struct Import {
+    pub id: i64,
     pub imported: String,
     pub file: String,
     pub account: String,
@@ -464,59 +807,527 @@ pub struct Import {
     pub added: i64,
     pub first: Option<String>,
     pub last: Option<String>,
+    /// What girfan found in the file; files imported before girfan checked them have none.
+    pub check: Option<crate::import::Check>,
 }
 
-/// The latest LIMIT imports of statement files, newest first.
-pub fn imports(c: &Connection, limit: usize) -> R<Vec<Import>> {
+/// The latest LIMIT imports of statement files, newest first; only ACCOUNT's when given.
+pub fn imports(c: &Connection, account: Option<&str>, limit: usize) -> R<Vec<Import>> {
     let mut st = c.prepare(
-        "SELECT i.imported, i.file, COALESCE(a.name, ''), i.format, i.rows, i.added, i.first_date, i.last_date \
-         FROM imports i LEFT JOIN accounts a USING (account_id) ORDER BY i.id DESC LIMIT ?1",
+        "SELECT i.id, i.imported, i.file, COALESCE(a.name, ''), i.format, i.rows, i.added, i.first_date, i.last_date, \
+         i.notes FROM imports i LEFT JOIN accounts a USING (account_id) WHERE ?1 IS NULL OR i.account_id = ?1 \
+         ORDER BY i.id DESC LIMIT ?2",
     )?;
-    let rows = st.query_map([limit as i64], |r| {
+    let rows = st.query_map(rusqlite::params![account, limit as i64], |r| {
         Ok(Import {
-            imported: r.get(0)?,
-            file: r.get(1)?,
-            account: r.get(2)?,
-            format: r.get(3)?,
-            rows: r.get(4)?,
-            added: r.get(5)?,
-            first: r.get(6)?,
-            last: r.get(7)?,
+            id: r.get(0)?,
+            imported: r.get(1)?,
+            file: r.get(2)?,
+            account: r.get(3)?,
+            format: r.get(4)?,
+            rows: r.get(5)?,
+            added: r.get(6)?,
+            first: r.get(7)?,
+            last: r.get(8)?,
+            check: r
+                .get::<_, Option<String>>(9)?
+                .and_then(|n| serde_json::from_str(&n).ok()),
         })
     })?;
     rows.collect()
+}
+
+/// How far an account's files go.
+pub struct Coverage {
+    pub id: String,
+    pub name: String,
+    pub card: bool,
+    pub transactions: i64,
+    pub files: i64,
+    pub last: Option<NaiveDate>,
+    /// The months from the first month with transactions to this month: ("2026-11", how many).
+    pub months: Vec<(String, i64)>,
+    /// When a newer file can be downloaded: a month after the newest transaction.
+    pub due: Option<NaiveDate>,
+    /// More than five weeks since the newest transaction.
+    pub late: bool,
+}
+
+/// id, name, card, transactions, files, first date, last date.
+type AccountRow = (
+    String,
+    String,
+    Option<bool>,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+);
+
+/// The coverage of every account, by name.
+pub fn coverage(c: &Connection, today: NaiveDate) -> R<Vec<Coverage>> {
+    let mut st = c.prepare(
+        "SELECT a.account_id, COALESCE(a.name, ''), a.type = 'credit', \
+         (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.account_id), \
+         (SELECT COUNT(*) FROM imports i WHERE i.account_id = a.account_id), \
+         (SELECT MIN(date) FROM transactions t WHERE t.account_id = a.account_id), \
+         (SELECT MAX(date) FROM transactions t WHERE t.account_id = a.account_id) \
+         FROM accounts a ORDER BY a.name COLLATE NOCASE",
+    )?;
+    let rows: Vec<AccountRow> = st
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<R<_>>()?;
+    let mut by_month = c.prepare(
+        "SELECT substr(date, 1, 7), COUNT(*) FROM transactions WHERE account_id = ?1 GROUP BY 1",
+    )?;
+    let day = |d: &Option<String>| {
+        d.as_deref()
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+    };
+    let mut out = vec![];
+    for (id, name, card, transactions, files, first, last) in rows {
+        let (first, last) = (day(&first), day(&last));
+        let counts: std::collections::HashMap<String, i64> = by_month
+            .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<R<_>>()?;
+        let months = match first {
+            Some(f) => {
+                let n =
+                    (today.year() - f.year()) * 12 + today.month() as i32 - f.month() as i32 + 1;
+                month_keys(today, n.max(1) as usize)
+                    .into_iter()
+                    .map(|k| {
+                        let v = counts.get(&k).copied().unwrap_or(0);
+                        (k, v)
+                    })
+                    .collect()
+            }
+            None => vec![],
+        };
+        let due = last.and_then(|l| l.checked_add_months(chrono::Months::new(1)));
+        out.push(Coverage {
+            late: last.is_some_and(|l| (today - l).num_days() > 35),
+            id,
+            name,
+            card: card.unwrap_or(false),
+            transactions,
+            files,
+            last,
+            months,
+            due,
+        });
+    }
+    Ok(out)
 }
 
 /// Walmart items that were not canceled or returned.
 const KEPT: &str = "COALESCE(status, '') NOT LIKE '%cancel%' AND COALESCE(status, '') NOT LIKE '%return%' \
                     AND COALESCE(status, '') NOT LIKE '%refund%'";
 
-/// Walmart since SINCE: (orders, their totals, savings, fees, tips).
-pub fn walmart_totals(c: &Connection, since: &str) -> R<(i64, f64, f64, f64, f64)> {
+/// An order's store, or "Online" for an order without one.
+const STORE: &str = "COALESCE(NULLIF(store, ''), 'Online')";
+/// An item's category, or "Other" for an item without one.
+const CATEGORY: &str = "COALESCE(NULLIF(category, ''), 'Other')";
+
+/// Which Walmart purchases a figure counts: all of them, or those of one category, one item or
+/// one store.
+#[derive(Default, Clone, PartialEq, Debug)]
+pub struct Shop {
+    pub category: Option<String>,
+    pub item: Option<String>,
+    pub store: Option<String>,
+}
+
+impl Shop {
+    /// Whether it counts only some items of an order, so that its sums are of item prices
+    /// rather than of order totals (which add tax and fees).
+    pub fn some_items(&self) -> bool {
+        self.category.is_some() || self.item.is_some()
+    }
+
+    /// Conditions on order_items that keep its items bought from FROM to before TO (dates, or
+    /// "" for no limit), and the values of their `?`s.
+    fn items(&self, from: &str, to: &str) -> (String, Vec<String>) {
+        let mut sql = KEPT.to_string();
+        let mut values = vec![];
+        let mut and = |cond: &str, value: &str| {
+            sql += &format!(" AND {cond}");
+            values.push(value.to_string());
+        };
+        if !from.is_empty() {
+            and("date >= ?", from);
+        }
+        if !to.is_empty() {
+            and("date < ?", to);
+        }
+        if let Some(v) = &self.category {
+            and(&format!("{CATEGORY} = ?"), v);
+        }
+        if let Some(v) = &self.item {
+            and("name = ?", v);
+        }
+        if let Some(v) = &self.store {
+            and(
+                &format!("order_id IN (SELECT order_id FROM orders WHERE {STORE} = ?)"),
+                v,
+            );
+        }
+        (sql, values)
+    }
+
+    /// Conditions on orders that keep its orders from FROM to before TO: those of its store, or
+    /// with some items, those that hold any of them.
+    fn orders(&self, from: &str, to: &str) -> (String, Vec<String>) {
+        if self.some_items() {
+            let (sql, values) = self.items(from, to);
+            return (
+                format!("order_id IN (SELECT order_id FROM order_items WHERE {sql})"),
+                values,
+            );
+        }
+        let mut sql = String::from("1");
+        let mut values = vec![];
+        for (cond, value) in [
+            ("date >= ?", from),
+            ("date < ?", to),
+            (&format!("{STORE} = ?"), self.store.as_deref().unwrap_or("")),
+        ] {
+            if !value.is_empty() {
+                sql += &format!(" AND {cond}");
+                values.push(value.to_string());
+            }
+        }
+        (sql, values)
+    }
+}
+
+/// What Walmart purchases add up to.
+#[derive(Default, Debug, PartialEq)]
+pub struct Spent {
+    pub orders: i64,
+    /// Order totals, or with some items, their prices.
+    pub spent: f64,
+    /// How many things were bought.
+    pub bought: f64,
+    pub savings: f64,
+    pub fees: f64,
+    pub tips: f64,
+}
+
+/// What SHOP's purchases from FROM to before TO (dates, or "" for no limit) add up to.
+pub fn walmart_spent(c: &Connection, shop: &Shop, from: &str, to: &str) -> R<Spent> {
+    let (cond, values) = shop.items(from, to);
+    let items: Spent = c.query_row(
+        &format!(
+            "SELECT COUNT(DISTINCT order_id), COALESCE(SUM(price), 0), COALESCE(SUM(quantity), 0), \
+             COALESCE(SUM(savings), 0) FROM order_items WHERE {cond}"
+        ),
+        rusqlite::params_from_iter(&values),
+        |r| {
+            Ok(Spent {
+                orders: r.get(0)?,
+                spent: r.get(1)?,
+                bought: r.get(2)?,
+                savings: r.get(3)?,
+                ..Default::default()
+            })
+        },
+    )?;
+    if shop.some_items() {
+        return Ok(items);
+    }
+    let (cond, values) = shop.orders(from, to);
     c.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(total), 0), COALESCE(SUM(savings), 0), COALESCE(SUM(fees), 0), \
-         COALESCE(SUM(tip), 0) FROM orders WHERE date >= ?1",
-        [since],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        &format!(
+            "SELECT COUNT(*), COALESCE(SUM(total), 0), COALESCE(SUM(savings), 0), COALESCE(SUM(fees), 0), \
+             COALESCE(SUM(tip), 0) FROM orders WHERE {cond}"
+        ),
+        rusqlite::params_from_iter(&values),
+        |r| {
+            Ok(Spent {
+                orders: r.get(0)?,
+                spent: r.get(1)?,
+                bought: items.bought,
+                savings: r.get(2)?,
+                fees: r.get(3)?,
+                tips: r.get(4)?,
+            })
+        },
     )
 }
 
-/// Walmart items since SINCE grouped by BY ("category" or "name"): (group, quantity, spent),
-/// most spent first.
+/// What SHOP spent in each of the last N months (as walmart_spent counts it), and how many
+/// things it bought: (month key, spent, bought).
+pub fn walmart_months(
+    c: &Connection,
+    today: NaiveDate,
+    n: usize,
+    shop: &Shop,
+) -> R<Vec<(String, f64, f64)>> {
+    let keys = month_keys(today, n);
+    let from = format!("{}-01", keys[0]);
+    let by_month =
+        |sql: &str, values: &[String]| -> R<std::collections::HashMap<String, (f64, f64)>> {
+            c.prepare(sql)?
+                .query_map(rusqlite::params_from_iter(values), |r| {
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+                })?
+                .collect()
+        };
+    let (cond, values) = shop.items(&from, "");
+    let items = by_month(
+        &format!(
+            "SELECT substr(date, 1, 7), SUM(price), SUM(quantity) FROM order_items WHERE {cond} GROUP BY 1"
+        ),
+        &values,
+    )?;
+    let orders = if shop.some_items() {
+        items.clone()
+    } else {
+        let (cond, values) = shop.orders(&from, "");
+        by_month(
+            &format!(
+                "SELECT substr(date, 1, 7), SUM(total), 0 FROM orders WHERE {cond} GROUP BY 1"
+            ),
+            &values,
+        )?
+    };
+    Ok(keys
+        .into_iter()
+        .map(|k| {
+            let spent = orders.get(&k).map_or(0.0, |v| v.0);
+            let bought = items.get(&k).map_or(0.0, |v| v.1);
+            (k, spent, bought)
+        })
+        .collect())
+}
+
+/// SHOP's items bought since SINCE grouped by BY ("category" or "name"): (group, quantity,
+/// spent), most spent first.
 pub fn walmart_by(
     c: &Connection,
     by: &str,
+    shop: &Shop,
     since: &str,
     limit: usize,
 ) -> R<Vec<(String, f64, f64)>> {
     let group = if by == "name" { "name" } else { "category" };
+    let (cond, values) = shop.items(since, "");
     let mut st = c.prepare(&format!(
         "SELECT COALESCE(NULLIF({group}, ''), 'Other'), SUM(quantity), SUM(price) FROM order_items \
-         WHERE date >= ?1 AND {KEPT} GROUP BY 1 ORDER BY 3 DESC LIMIT ?2"
+         WHERE {cond} GROUP BY 1 ORDER BY 3 DESC LIMIT {limit}"
     ))?;
-    let rows = st.query_map(rusqlite::params![since, limit as i64], |r| {
+    let rows = st.query_map(rusqlite::params_from_iter(&values), |r| {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
     })?;
+    rows.collect()
+}
+
+/// What SHOP's items cost in each of the last N months, grouped by BY ("category" or "name"):
+/// the TOP groups, and "Other" for the rest.
+pub fn walmart_by_month(
+    c: &Connection,
+    today: NaiveDate,
+    n: usize,
+    top: usize,
+    by: &str,
+    shop: &Shop,
+) -> R<(Vec<String>, Vec<Named>)> {
+    let keys = month_keys(today, n);
+    let group = if by == "name" { "name" } else { "category" };
+    let (cond, values) = shop.items(&format!("{}-01", keys[0]), "");
+    let mut st = c.prepare(&format!(
+        "SELECT substr(date, 1, 7), COALESCE(NULLIF({group}, ''), 'Other'), SUM(price) FROM order_items \
+         WHERE {cond} GROUP BY 1, 2"
+    ))?;
+    let rows = st.query_map(rusqlite::params_from_iter(&values), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, f64>(2)?,
+        ))
+    })?;
+    let mut by: std::collections::HashMap<String, Vec<f64>> = Default::default();
+    for row in rows {
+        let (m, name, v) = row?;
+        if let Some(i) = keys.iter().position(|k| *k == m) {
+            by.entry(name).or_insert_with(|| vec![0.0; n])[i] += v;
+        }
+    }
+    let mut all: Vec<Named> = by.into_iter().collect();
+    all.sort_by(|a, b| b.1.iter().sum::<f64>().total_cmp(&a.1.iter().sum::<f64>()));
+    let mut out: Vec<Named> = vec![];
+    let mut other = vec![0.0; n];
+    for (i, (name, values)) in all.into_iter().enumerate() {
+        if i < top && name != "Other" {
+            out.push((name, values));
+        } else {
+            for (o, v) in other.iter_mut().zip(values) {
+                *o += v;
+            }
+        }
+    }
+    if other.iter().any(|v| *v > 0.005) {
+        out.push(("Other".into(), other));
+    }
+    Ok((keys, out))
+}
+
+/// An item bought more than once whose price changed.
+pub struct PriceChange {
+    pub name: String,
+    pub first: f64,
+    pub first_date: String,
+    pub last: f64,
+    pub last_date: String,
+    pub times: i64,
+    /// Its price for one each time it was bought.
+    pub history: Vec<f64>,
+}
+
+/// SHOP's items bought on two days or more since SINCE whose price for one changed, the
+/// largest change (in percent) first.
+pub fn walmart_prices(c: &Connection, shop: &Shop, since: &str) -> R<Vec<PriceChange>> {
+    let (cond, values) = shop.items(since, "");
+    let mut st = c.prepare(&format!(
+        "SELECT name, date, price / MAX(quantity, 1) FROM order_items WHERE {cond} \
+         AND name IS NOT NULL AND price > 0 ORDER BY name, date"
+    ))?;
+    let rows = st.query_map(rusqlite::params_from_iter(&values), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, f64>(2)?,
+        ))
+    })?;
+    let mut out: Vec<PriceChange> = vec![];
+    for row in rows {
+        let (name, date, each) = row?;
+        match out.last_mut() {
+            Some(p) if p.name == name => {
+                if date != p.last_date {
+                    p.times += 1;
+                }
+                p.last = each;
+                p.last_date = date;
+                p.history.push(each);
+            }
+            _ => out.push(PriceChange {
+                name,
+                first: each,
+                first_date: date.clone(),
+                last: each,
+                last_date: date,
+                times: 1,
+                history: vec![each],
+            }),
+        }
+    }
+    out.retain(|p| p.times > 1 && (p.last - p.first).abs() >= 0.01);
+    out.sort_by(|a, b| {
+        ((b.last - b.first) / b.first)
+            .abs()
+            .total_cmp(&((a.last - a.first) / a.first).abs())
+    });
+    Ok(out)
+}
+
+/// For SHOP's items bought in two months or more of the last N: how much more (above 0) or
+/// less they cost in each month than the first time in those months, as a share of that first
+/// price (0.05 is 5% more), weighted by what was paid; None for a month without any. And the
+/// same over all those months.
+pub fn walmart_index(
+    c: &Connection,
+    today: NaiveDate,
+    n: usize,
+    shop: &Shop,
+) -> R<(Vec<Option<f64>>, Option<f64>)> {
+    let keys = month_keys(today, n);
+    let (cond, values) = shop.items(&format!("{}-01", keys[0]), "");
+    let mut st = c.prepare(&format!(
+        "SELECT name, substr(date, 1, 7), MAX(quantity, 1), price FROM order_items WHERE {cond} \
+         AND name IS NOT NULL AND price > 0 ORDER BY name, date"
+    ))?;
+    let rows = st.query_map(rusqlite::params_from_iter(&values), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, f64>(2)?,
+            r.get::<_, f64>(3)?,
+        ))
+    })?;
+    // what was paid, and what it would have cost at the first price, in each month
+    let (mut paid, mut was) = (vec![0.0; n], vec![0.0; n]);
+    let mut first: std::collections::HashMap<String, (usize, f64)> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let (name, month, quantity, price) = row?;
+        let Some(i) = keys.iter().position(|k| *k == month) else {
+            continue;
+        };
+        match first.get(&name) {
+            None => {
+                first.insert(name, (i, price / quantity));
+            }
+            Some(&(m, each)) if m != i => {
+                paid[i] += price;
+                was[i] += each * quantity;
+            }
+            Some(_) => {}
+        }
+    }
+    let share = |p: f64, w: f64| (w > 0.005).then(|| p / w - 1.0);
+    let months = paid.iter().zip(&was).map(|(p, w)| share(*p, *w)).collect();
+    Ok((months, share(paid.iter().sum(), was.iter().sum())))
+}
+
+/// One purchase of an item.
+pub struct Purchase {
+    pub date: String,
+    pub order: String,
+    pub quantity: f64,
+    pub price: f64,
+    /// The price for one.
+    pub each: f64,
+    pub category: Option<String>,
+}
+
+/// Each time the item NAME was bought (and not canceled or returned), the first first.
+pub fn walmart_purchases(c: &Connection, name: &str) -> R<Vec<Purchase>> {
+    let mut st = c.prepare(&format!(
+        "SELECT date, order_id, quantity, price, price / MAX(quantity, 1), NULLIF(category, '') \
+         FROM order_items WHERE name = ?1 AND {KEPT} ORDER BY date, order_id"
+    ))?;
+    let rows = st.query_map([name], |r| {
+        Ok(Purchase {
+            date: r.get(0)?,
+            order: r.get(1)?,
+            quantity: r.get(2)?,
+            price: r.get(3)?,
+            each: r.get(4)?,
+            category: r.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Where Walmart orders since SINCE came from: (store, orders, their totals), most spent first.
+pub fn walmart_stores(c: &Connection, since: &str) -> R<Vec<(String, i64, f64)>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {STORE}, COUNT(*), COALESCE(SUM(total), 0) FROM orders WHERE date >= ?1 GROUP BY 1 \
+         ORDER BY 3 DESC"
+    ))?;
+    let rows = st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     rows.collect()
 }
 
@@ -528,26 +1339,213 @@ pub struct Order {
     pub total: Option<f64>,
     pub payment: Option<String>,
     pub status: Option<String>,
+    pub store: String,
+    /// What each card paid, when it was paid in parts.
+    pub split: Option<String>,
 }
 
-/// The latest LIMIT Walmart orders.
-pub fn walmart_orders(c: &Connection, limit: usize) -> R<Vec<Order>> {
-    let mut st = c.prepare(
-        "SELECT o.date, o.order_id, o.type, (SELECT COUNT(*) FROM order_items i WHERE i.order_id = o.order_id), \
-         o.total, o.payment, o.status FROM orders o ORDER BY o.date DESC LIMIT ?1",
-    )?;
-    let rows = st.query_map([limit as i64], |r| {
-        Ok(Order {
-            date: r.get(0)?,
-            id: r.get(1)?,
-            kind: r.get(2)?,
-            items: r.get(3)?,
-            total: r.get(4)?,
-            payment: r.get(5)?,
-            status: r.get(6)?,
-        })
-    })?;
+/// The columns of an Order, from orders as o.
+const ORDER: &str = "o.date, o.order_id, o.type, (SELECT COUNT(*) FROM order_items i WHERE i.order_id = o.order_id), \
+                     o.total, o.payment, o.status, COALESCE(NULLIF(o.store, ''), 'Online'), o.split";
+
+fn order(r: &Row) -> R<Order> {
+    Ok(Order {
+        date: r.get(0)?,
+        id: r.get(1)?,
+        kind: r.get(2)?,
+        items: r.get(3)?,
+        total: r.get(4)?,
+        payment: r.get(5)?,
+        status: r.get(6)?,
+        store: r.get(7)?,
+        split: r.get(8)?,
+    })
+}
+
+/// SHOP's latest LIMIT Walmart orders.
+pub fn walmart_orders(c: &Connection, shop: &Shop, limit: usize) -> R<Vec<Order>> {
+    let (cond, values) = shop.orders("", "");
+    let mut st = c.prepare(&format!(
+        "SELECT {ORDER} FROM orders o WHERE {cond} ORDER BY o.date DESC, o.order_id DESC LIMIT {limit}"
+    ))?;
+    let rows = st.query_map(rusqlite::params_from_iter(&values), order)?;
     rows.collect()
+}
+
+/// An item of an order.
+pub struct Item {
+    pub name: String,
+    pub category: String,
+    pub quantity: f64,
+    pub price: f64,
+    pub savings: f64,
+    pub status: Option<String>,
+}
+
+/// A Walmart order with its items and what its total is made of.
+pub struct OrderDetail {
+    pub order: Order,
+    pub subtotal: f64,
+    pub savings: f64,
+    pub fees: f64,
+    pub tax: f64,
+    pub tip: f64,
+    pub refund: f64,
+    pub lines: Vec<Item>,
+}
+
+/// The Walmart order ID, if there is one.
+pub fn walmart_order(c: &Connection, id: &str) -> R<Option<OrderDetail>> {
+    let found = c.query_row(
+        &format!(
+            "SELECT {ORDER}, COALESCE(o.subtotal, 0), COALESCE(o.savings, 0), COALESCE(o.fees, 0), \
+             COALESCE(o.tax, 0), COALESCE(o.tip, 0), COALESCE(o.refund, 0) FROM orders o WHERE o.order_id = ?1"
+        ),
+        [id],
+        |r| {
+            Ok(OrderDetail {
+                order: order(r)?,
+                subtotal: r.get(9)?,
+                savings: r.get(10)?,
+                fees: r.get(11)?,
+                tax: r.get(12)?,
+                tip: r.get(13)?,
+                refund: r.get(14)?,
+                lines: vec![],
+            })
+        },
+    );
+    let mut detail = match found {
+        Ok(d) => d,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut st = c.prepare(&format!(
+        "SELECT COALESCE(name, ''), {CATEGORY}, COALESCE(quantity, 1), COALESCE(price, 0), COALESCE(savings, 0), \
+         status FROM order_items WHERE order_id = ?1 ORDER BY price DESC"
+    ))?;
+    detail.lines = st
+        .query_map([id], |r| {
+            Ok(Item {
+                name: r.get(0)?,
+                category: r.get(1)?,
+                quantity: r.get(2)?,
+                price: r.get(3)?,
+                savings: r.get(4)?,
+                status: r.get(5)?,
+            })
+        })?
+        .collect::<R<_>>()?;
+    Ok(Some(detail))
+}
+
+/// The Walmart order a charge of AMOUNT on DATE paid for: one of that total from 10 days before
+/// the charge to 3 days after it, the closest in date (as `walmart_paid` the other way). The
+/// AMOUNT may be the part a card paid of an order paid in parts.
+pub fn walmart_order_paid(c: &Connection, date: &str, amount: f64) -> R<Option<String>> {
+    let mut st = c.prepare(
+        "SELECT order_id, total, split FROM orders \
+         WHERE date BETWEEN date(?1, '-10 days') AND date(?1, '+3 days') \
+         ORDER BY ABS(julianday(date) - julianday(?1))",
+    )?;
+    let near: Vec<(String, Option<f64>, Option<String>)> = st
+        .query_map([date], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<R<_>>()?;
+    let paid = |total: f64, split: Option<&str>| {
+        order_parts(total, split)
+            .iter()
+            .any(|p| (p - amount).abs() < 0.005)
+    };
+    // the order of that total first, then one with a part of that amount
+    Ok(near
+        .iter()
+        .find(|(_, t, _)| t.is_some_and(|t| (t - amount).abs() < 0.005))
+        .or_else(|| {
+            near.iter()
+                .find(|(_, t, s)| paid(t.unwrap_or(0.0), s.as_deref()))
+        })
+        .map(|(id, _, _)| id.clone()))
+}
+
+/// The amounts an order of TOTAL was paid in: those of its payment SPLIT ("Visa ending in
+/// 1234: $20.00 || Gift card ending in 5678: $5.00") when it was paid in parts, else its total.
+pub fn order_parts(total: f64, split: Option<&str>) -> Vec<f64> {
+    let parts: Vec<f64> = split
+        .unwrap_or("")
+        .split("||")
+        .filter_map(|p| crate::csv::parse_amount(p.rsplit_once(':')?.1.trim()))
+        .collect();
+    if parts.len() >= 2 { parts } else { vec![total] }
+}
+
+/// The charges that paid an order of DATE and TOTAL, paid in parts as its SPLIT says, if any:
+/// one for each part paid by a card whose statements girfan has.
+pub fn walmart_charges(
+    c: &Connection,
+    date: &str,
+    total: f64,
+    split: Option<&str>,
+) -> R<Vec<Paid>> {
+    let mut out = vec![];
+    for part in order_parts(total, split) {
+        if let Some(p) = walmart_paid(c, date, part)? {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// How payees of Walmart look on statements.
+const WALMART_NAMES: &[&str] = &[
+    "WALMART",
+    "WAL-MART",
+    "WAL MART",
+    "WM SUPERCENTER",
+    "WM.COM",
+];
+
+/// Whether a payee NAME is Walmart.
+pub fn is_walmart(name: &str) -> bool {
+    let up = name.to_uppercase();
+    WALMART_NAMES.iter().any(|w| up.contains(w))
+}
+
+/// The charge that paid for an order: (date, account, amount).
+pub struct Paid {
+    pub date: String,
+    pub account: String,
+    pub amount: f64,
+}
+
+/// The transaction of a Walmart payee for the TOTAL of an order of DATE, from 3 days before
+/// it to 10 days after (a delivery is charged when it comes), the closest in date.
+pub fn walmart_paid(c: &Connection, date: &str, total: f64) -> R<Option<Paid>> {
+    let named = WALMART_NAMES
+        .iter()
+        .map(|w| format!("UPPER(t.name || ' ' || COALESCE(t.merchant, '')) LIKE '%{w}%'"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let found = c.query_row(
+        &format!(
+            "SELECT t.date, COALESCE(a.name, 'An account') || COALESCE(' ··' || a.mask, ''), t.amount \
+             FROM transactions t LEFT JOIN accounts a ON a.account_id = t.account_id \
+             WHERE ABS(t.amount - ?2) < 0.005 AND t.date BETWEEN date(?1, '-3 days') AND date(?1, '+10 days') \
+             AND ({named}) ORDER BY ABS(julianday(t.date) - julianday(?1)) LIMIT 1"
+        ),
+        rusqlite::params![date, total],
+        |r| {
+            Ok(Paid {
+                date: r.get(0)?,
+                account: r.get(1)?,
+                amount: r.get(2)?,
+            })
+        },
+    );
+    match found {
+        Ok(p) => Ok(Some(p)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// How often a charge comes back: its usual number of days (or months) apart, the range of days
@@ -614,8 +1612,10 @@ pub struct Recurring {
     /// What one charge costs now: the latest, or the average of the last year's when it varies.
     pub amount: f64,
     pub varies: bool,
-    /// The amount before the latest charge, when the latest changed it.
+    /// The amount before the price changed, when it changed within the last year's charges.
     pub was: Option<f64>,
+    /// The first charge at the new price.
+    pub changed: Option<NaiveDate>,
     pub last: NaiveDate,
     pub next: NaiveDate,
     /// Still charged: the account's statements since the last charge are not long enough to
@@ -690,7 +1690,8 @@ fn series(
         return None;
     }
     let n = amounts.len();
-    let recent = &amounts[n.saturating_sub(cad.per_year as usize)..];
+    let start = n.saturating_sub(cad.per_year as usize);
+    let recent = &amounts[start..];
     let changes = recent
         .windows(2)
         .filter(|w| (w[1] - w[0]).abs() >= 0.01)
@@ -702,8 +1703,14 @@ fn series(
     } else {
         latest
     };
-    let was =
-        (!varies && n >= 2 && (latest - amounts[n - 2]).abs() >= 0.01).then(|| amounts[n - 2]);
+    // the last change of price among the last year's charges
+    let step = (!varies)
+        .then(|| {
+            (start + 1..n)
+                .rev()
+                .find(|&i| (amounts[i] - amounts[i - 1]).abs() >= 0.01)
+        })
+        .flatten();
     let last = days[n - 1].0;
     let next = if cad.months > 0 {
         last.checked_add_months(chrono::Months::new(cad.months))?
@@ -723,7 +1730,8 @@ fn series(
         every: cad.name,
         amount,
         varies,
-        was,
+        was: step.map(|i| amounts[i - 1]),
+        changed: step.map(|i| days[i].0),
         last,
         next,
         active: end <= last + Duration::days(cad.max + (cad.days / 4).max(3)),
@@ -1016,6 +2024,7 @@ pub mod tests {
             ]
         );
         assert_eq!(found[1].next.to_string(), "2026-12-05");
+        assert_eq!(found[1].changed.unwrap().to_string(), "2026-11-05");
         assert_eq!(found[1].words, "netflix com ca");
         assert!(
             alerts(&db.conn, today())

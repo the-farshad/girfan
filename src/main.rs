@@ -1,8 +1,12 @@
 //! girfan: your bank accounts, cards and spending, kept on your own computer.
 
+mod category;
+mod chart;
+mod check;
 mod csv;
 mod import;
 mod ofx;
+mod pdf;
 mod report;
 mod store;
 mod tui;
@@ -69,6 +73,21 @@ enum Cmd {
     },
     /// List your accounts
     Banks,
+    /// Show the layout of PDF statements with every letter and digit hidden (but the words
+    /// statements use for columns and balances), and what girfan finds in them: to report a
+    /// statement girfan misreads without showing what is in it. Needs no passphrase.
+    PdfLayout {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Check how girfan reads statement files, without keeping them and without showing what
+    /// is in them: each file's kind, account, lines, months and balances as counts, and what
+    /// girfan could not read with every letter and digit hidden. A folder stands for the files
+    /// in it. Needs no passphrase; nothing is saved.
+    Check {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Alert settings: big-charge in dollars (default 500), due-days (default 5)
     Set { key: SetKey, value: f64 },
 }
@@ -97,6 +116,28 @@ fn run(cli: Cli) -> Result<(), String> {
     let ctx = Ctx::from_env();
     if let Some(Cmd::Serve) = cli.cmd {
         return web::serve_locked(ctx.dir);
+    }
+    if let Some(Cmd::PdfLayout { files }) = &cli.cmd {
+        for f in files {
+            let data = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+            let text = pdf::text(&data).map_err(|e| format!("{}: {e}", f.display()))?;
+            let st = pdf::read(&text, Local::now().date_naive());
+            println!(
+                "{}\n\n{}\n\n{}",
+                pdf::findings(&st, &text),
+                pdf::layout(&text),
+                st.skipped
+                    .iter()
+                    .map(|l| format!("not read: {}", pdf::layout(l)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+        return Ok(());
+    }
+    if let Some(Cmd::Check { files }) = &cli.cmd {
+        print!("{}", check::run(files, Local::now().date_naive())?);
+        return Ok(());
     }
     let mut secrets = Secrets::load(&ctx)?;
     let cmd = cli.cmd.unwrap_or(Cmd::Dash);
@@ -133,10 +174,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 tui::transaction_lines(&rows, &style, tui::width()).join("\n")
             );
         }
-        Cmd::Serve => unreachable!("handled before the secrets are opened"),
+        Cmd::Serve | Cmd::PdfLayout { .. } | Cmd::Check { .. } => {
+            unreachable!("handled before the secrets are opened")
+        }
         Cmd::Web { no_browser } => web::serve(&ctx, &mut db, !no_browser)?,
         Cmd::Import { files, name } => {
             let target = name.map_or(import::Target::Auto, import::Target::Named);
+            let since = import::last_import(&db.conn);
             for f in files {
                 let data = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
                 let file = f
@@ -150,6 +194,9 @@ fn run(cli: Cli) -> Result<(), String> {
                          and this command reads the rest"
                     ),
                 }
+            }
+            for (account, gap) in import::gaps(&mut db, since) {
+                eprintln!("girfan: {account}: {gap}");
             }
         }
         Cmd::Banks => {

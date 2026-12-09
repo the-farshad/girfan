@@ -103,13 +103,13 @@ pub fn parse(text: &str) -> Statement {
 }
 
 /// Adds the OFX statement TEXT, from FILE, to the database: (account name, new transactions,
-/// transactions).
+/// transactions, what girfan found in it).
 pub fn import(
     db: &mut Database,
     file: &str,
     text: &str,
     name: Option<&str>,
-) -> Result<(String, usize, usize), String> {
+) -> Result<(String, usize, usize, crate::import::Check), String> {
     let st = parse(text);
     if st.txns.is_empty() && st.balance.is_none() {
         return Err(format!("{file}: no OFX transactions or balance found"));
@@ -137,6 +137,19 @@ pub fn import(
                   params![account_id, shown, Some(mask).filter(|m| !m.is_empty()), if st.card { "credit" } else { "depository" },
                           st.balance, now()])
             .map_err(|e| e.to_string())?;
+        let dates: Vec<&str> = st.txns.iter().map(|t| t.date.as_str()).collect();
+        let mut check = crate::import::Check {
+            format: format!(
+                "{} statement",
+                Path::new(file)
+                    .extension()
+                    .map_or("OFX".into(), |x| x.to_string_lossy().to_uppercase())
+            ),
+            account: "the account number in the file".into(),
+            warnings: crate::import::warnings(&dates),
+            ..Default::default()
+        };
+        let mut ids = vec![];
         let mut added = 0;
         for t in &st.txns {
             let rule = if st.card && t.amount < 0.0 && t.kind.contains("PAYMENT") {
@@ -145,15 +158,21 @@ pub fn import(
                 classify(&t.name, t.amount, st.card)
             };
             let (category, detail) = (rule.map(|r| r.0), rule.map(|r| r.1));
+            let id = format!("ofx:{}", digest(&format!("{account_id}|{}", t.fitid), 20));
             added += c.execute("INSERT OR IGNORE INTO transactions (transaction_id, account_id, date, name, amount, category, \
-                                detail, pending) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
-                               params![format!("ofx:{}", digest(&format!("{account_id}|{}", t.fitid), 20)), account_id, t.date,
-                                       t.name, t.amount, category, detail])
+                                detail, pending, source_category) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?6)",
+                               params![id, account_id, t.date, t.name, t.amount, category, detail])
                 .map_err(|e| e.to_string())?;
+            if t.amount > 0.0 {
+                check.money_out += t.amount;
+            } else {
+                check.money_in -= t.amount;
+            }
+            ids.push(format!("t:{id}"));
         }
-        let dates: Vec<&str> = st.txns.iter().map(|t| t.date.as_str()).collect();
-        record(c, file, &account_id, "OFX", &dates, added)?;
-        Ok((shown, added, st.txns.len()))
+        record(c, file, &account_id, "OFX", &dates, &ids, added, &check)?;
+        crate::category::apply(c).map_err(|e| e.to_string())?;
+        Ok((shown, added, st.txns.len(), check))
     })
 }
 
@@ -204,11 +223,15 @@ DATA:OFXSGML
         let ctx = t.ctx("correct horse battery staple");
         let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
         assert_eq!(
-            import(&mut db, "apple.ofx", CARD_OFX, None).unwrap(),
+            import(&mut db, "apple.ofx", CARD_OFX, None)
+                .map(|r| (r.0, r.1, r.2))
+                .unwrap(),
             ("Apple Card".into(), 2, 2)
         );
         assert_eq!(
-            import(&mut db, "apple.ofx", CARD_OFX, None).unwrap(),
+            import(&mut db, "apple.ofx", CARD_OFX, None)
+                .map(|r| (r.0, r.1, r.2))
+                .unwrap(),
             ("Apple Card".into(), 0, 2)
         );
         let detail: String = db

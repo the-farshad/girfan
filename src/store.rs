@@ -34,8 +34,35 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE TABLE IF NOT EXISTS order_items (
   item_key TEXT PRIMARY KEY, order_id TEXT, date TEXT, name TEXT, quantity REAL, price REAL,
   savings REAL, category TEXT, budget TEXT, status TEXT);
+CREATE TABLE IF NOT EXISTS rules (words TEXT PRIMARY KEY, category TEXT);
+CREATE TABLE IF NOT EXISTS item_categories (name TEXT PRIMARY KEY, category TEXT);
+CREATE TABLE IF NOT EXISTS import_rows (
+  import_id INTEGER, row_id TEXT, PRIMARY KEY (import_id, row_id));
+CREATE INDEX IF NOT EXISTS import_rows_row ON import_rows (row_id);
 CREATE INDEX IF NOT EXISTS transactions_date ON transactions (date);
 ";
+
+/// Columns added to a table after girfan first made it: (table, column, type, and what fills
+/// it in rows that were there before).
+const ADDED: &[(&str, &str, &str, &str)] = &[
+    ("imports", "notes", "TEXT", ""),
+    // the category the file gave, kept apart from the one shown, which rules can change
+    (
+        "transactions",
+        "source_category",
+        "TEXT",
+        "UPDATE transactions SET source_category = category",
+    ),
+    // what each card paid of a Walmart order paid in parts
+    ("orders", "split", "TEXT", ""),
+    // the category Walmart's file gave an item, kept apart from the one shown
+    (
+        "order_items",
+        "source_category",
+        "TEXT",
+        "UPDATE order_items SET source_category = category",
+    ),
+];
 
 /// Where the passphrase comes from.
 pub enum Pass {
@@ -203,6 +230,8 @@ pub struct Database {
     path: PathBuf,
     key: [u8; 32],
     stamp: Option<SystemTime>,
+    /// Saved after each change; a scratch database never is.
+    kept: bool,
 }
 
 fn sql(e: rusqlite::Error) -> String {
@@ -236,6 +265,20 @@ impl Database {
             path,
             key,
             stamp: None,
+            kept: true,
+        };
+        db.read()?;
+        Ok(db)
+    }
+
+    /// An empty database in memory only, never saved: for reading files without keeping them.
+    pub fn scratch() -> Result<Self, String> {
+        let mut db = Database {
+            conn: Connection::open_in_memory().map_err(sql)?,
+            path: PathBuf::new(),
+            key: random(),
+            stamp: None,
+            kept: false,
         };
         db.read()?;
         Ok(db)
@@ -263,7 +306,24 @@ impl Database {
                 .map_err(sql)?;
             self.stamp = self.mtime();
         }
-        self.conn.execute_batch(SCHEMA).map_err(sql)
+        self.conn.execute_batch(SCHEMA).map_err(sql)?;
+        for (table, column, kind, fill) in ADDED {
+            let has = self
+                .conn
+                .prepare(&format!(
+                    "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
+                ))
+                .and_then(|mut st| st.exists([column]))
+                .map_err(sql)?;
+            if !has {
+                self.conn
+                    .execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN {column} {kind}; {fill}"
+                    ))
+                    .map_err(sql)?;
+            }
+        }
+        Ok(())
     }
 
     /// Reloads the database when another girfan command has saved it since.
@@ -288,6 +348,9 @@ impl Database {
         &mut self,
         f: impl FnOnce(&Connection) -> Result<T, String>,
     ) -> Result<T, String> {
+        if !self.kept {
+            return f(&self.conn);
+        }
         let mut lock_path = self.path.as_os_str().to_owned();
         lock_path.push(".lock");
         fs::create_dir_all(self.path.parent().expect("a folder")).map_err(|e| e.to_string())?;
