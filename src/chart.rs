@@ -3,7 +3,7 @@
 //! has a tooltip on each mark, a legend when it shows two series or more, and its figures in a
 //! table under it.
 //!
-//! Colors are set in CSS (`--c1` … `--c7`, `--c0` for "Other", `--in-bar` and `--out-bar`), as
+//! Colors are set in CSS (`--c1` … `--c6`, `--c0` for "Other", `--in-bar` and `--out-bar`), as
 //! a categorical palette checked for color-blind readers in light and dark mode; `light-dark()`
 //! picks the one of the theme.
 
@@ -11,16 +11,16 @@ use crate::util::{esc, money};
 use chrono::{Datelike, Duration, NaiveDate};
 
 pub const CSS: &str = "
-:root{--c1:light-dark(#2a78d6,#3987e5);--c2:light-dark(#eb6834,#d95926);--c3:light-dark(#1baf7a,#199e70);
---c4:light-dark(#eda100,#c98500);--c5:light-dark(#e87ba4,#d55181);--c6:#008300;--c7:light-dark(#6250d6,#9085e9);
---c0:light-dark(#9aa5b1,#5d6b7a);--in-bar:var(--c3);--out-bar:var(--c1);--h0:light-dark(#e4e9ef,#222c38);
---h1:light-dark(#cde2fb,#184f95);--h2:light-dark(#86b6ef,#256abf);--h3:#3987e5;--h4:light-dark(#1c5cab,#6da7ec);
---h5:light-dark(#0d366b,#b7d3f6)}
+:root{--c1:light-dark(#3a56c9,#6f88ea);--c2:light-dark(#eb6834,#d95926);--c3:light-dark(#1baf7a,#199e70);
+--c4:light-dark(#eda100,#c98500);--c5:light-dark(#e87ba4,#d55181);--c6:#008300;
+--c0:light-dark(#a3abb8,#5d6676);--in-bar:var(--c3);--out-bar:var(--c1);--h0:light-dark(#e6e9f0,#1f2633);
+--h1:light-dark(#d3daf7,#1f2b5c);--h2:light-dark(#a2b1ef,#2d4096);--h3:light-dark(#6a82e0,#4a66d4);
+--h4:light-dark(#3a56c9,#8197ee);--h5:light-dark(#1f2f7d,#c2cdf8)}
 .k0{background:var(--c0)}.k1{background:var(--c1)}.k2{background:var(--c2)}.k3{background:var(--c3)}
-.k4{background:var(--c4)}.k5{background:var(--c5)}.k6{background:var(--c6)}.k7{background:var(--c7)}
+.k4{background:var(--c4)}.k5{background:var(--c5)}.k6{background:var(--c6)}
 .kin{background:var(--in-bar)}.kout{background:var(--out-bar)}.knet{background:var(--ink)}
 svg .k1{stroke:var(--c1)}svg .k2{stroke:var(--c2)}svg .k3{stroke:var(--c3)}svg .k4{stroke:var(--c4)}
-svg .k5{stroke:var(--c5)}svg .k6{stroke:var(--c6)}svg .k7{stroke:var(--c7)}svg .k0{stroke:var(--c0)}svg .kmut{stroke:var(--mut)}
+svg .k5{stroke:var(--c5)}svg .k6{stroke:var(--c6)}svg .k0{stroke:var(--c0)}svg .kmut{stroke:var(--mut)}
 svg [class^=k]{background:none}
 .chart{margin:4px 0 0}
 .plot{position:relative;margin:6px 0 0 46px}
@@ -292,7 +292,7 @@ pub fn stacked(labels: &[(String, String)], series: &[Series], height: u32) -> S
         if s.name == "Other" {
             "k0".to_string()
         } else {
-            format!("k{}", k % 7 + 1)
+            format!("k{}", k % 6 + 1)
         }
     };
     let cols: String = (0..labels.len())
@@ -858,20 +858,20 @@ pub fn donut(rows: &[Bar], middle: &str) -> String {
     }
     let other = Bar {
         label: "Other".into(),
-        value: rows.iter().skip(7).map(|r| r.value).sum(),
+        value: rows.iter().skip(6).map(|r| r.value).sum(),
         mark: None,
         href: None,
         note: None,
     };
-    if rows.len() > 7 {
-        rows.truncate(7);
+    if rows.len() > 6 {
+        rows.truncate(6);
         rows.push(&other);
     }
     let class = |k: usize, r: &Bar| {
         if r.label == "Other" {
             "k0".to_string()
         } else {
-            format!("k{}", k % 7 + 1)
+            format!("k{}", k % 6 + 1)
         }
     };
     let mut ring = String::new();

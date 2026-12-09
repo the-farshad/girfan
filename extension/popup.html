@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>girfan</title>
+<style>
+  :root { color-scheme: light dark; --ink: light-dark(#151c2c, #e8ebf2); --mut: light-dark(#5b6478, #98a2b6);
+    --line: light-dark(#e0e4ec, #252d3c); --accent: light-dark(#3447a6, #91a3f3); --in: light-dark(#167a4b, #5cc28f);
+    --bad: light-dark(#b42318, #ff7b72); --bg: light-dark(#fff, #141a25); }
+  body { margin: 0; width: 340px; padding: 14px 16px; font: 14px/1.5 system-ui, sans-serif; color: var(--ink);
+    background: var(--bg); }
+  h1 { font: 600 19px/1.2 'Iowan Old Style', Charter, Georgia, serif; margin: 0 0 10px; }
+  h2 { font-size: 13px; color: var(--mut); font-weight: 600; margin: 14px 0 6px; }
+  label { display: block; font-size: 12.5px; color: var(--mut); margin: 0 0 8px; }
+  input, textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 3px; font: inherit; color: var(--ink);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+  button { font: inherit; font-weight: 600; color: #fff; background: var(--accent); border: 0; border-radius: 8px;
+    padding: 7px 14px; cursor: pointer; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { padding: 5px 0; border-bottom: 1px solid var(--line); }
+  li:last-child { border: 0; }
+  small { display: block; color: var(--mut); }
+  .ok { color: var(--in); } .bad { color: var(--bad); } .mut { color: var(--mut); }
+</style>
+</head>
+<body>
+<h1>girfan</h1>
+<p class="mut">Statements and exports you download from these sites go to girfan by themselves.</p>
+<h2>Accounts</h2>
+<ul id="accounts"><li class="mut">Asking girfan…</li></ul>
+<h2>Sent lately</h2>
+<ul id="sent"></ul>
+<h2>Settings</h2>
+<form id="settings">
+  <label>girfan's address<input name="address" placeholder="http://127.0.0.1:8080"></label>
+  <label>Pairing code (from girfan's Settings)<input name="code" autocomplete="off"></label>
+  <label>Your bank's sites, one per line<textarea name="sites" rows="4"></textarea></label>
+  <button>Save</button> <span id="saved" class="mut"></span>
+</form>
+<script src="shared.js"></script>
+<script src="popup.js"></script>
+</body>
+</html>

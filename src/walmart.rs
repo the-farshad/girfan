@@ -18,10 +18,23 @@ pub enum Kind {
     Items,
 }
 
+/// Other names of the columns girfan reads: Walmart Invoice Exporter's combined workbook and
+/// Quick Export say "Qty", "Item", "Status" and "Driver Tip".
+const SAME: &[(&str, &str)] = &[
+    ("quantity", "qty"),
+    ("product name", "item"),
+    ("delivery status", "status"),
+    ("order status", "status"),
+    ("tip", "driver tip"),
+];
+
 fn col(header: &[String], name: &str) -> Option<usize> {
-    header
-        .iter()
-        .position(|h| h.trim().eq_ignore_ascii_case(name))
+    let find = |n: &str| header.iter().position(|h| h.trim().eq_ignore_ascii_case(n));
+    find(name).or_else(|| {
+        SAME.iter()
+            .find(|(k, _)| *k == name)
+            .and_then(|(_, other)| find(other))
+    })
 }
 
 /// Which Walmart file HEADER is the header of, if any.
@@ -242,6 +255,162 @@ pub fn import_order(
     })
 }
 
+/// The orders of Walmart Invoice Exporter's JSON export (a list of orders, each with its items),
+/// as the rows of an orders file and of an items file. None for any other text.
+pub fn json(text: &str) -> Option<(crate::csv::Rows, crate::csv::Rows)> {
+    let t = text.trim_start_matches('\u{feff}').trim_start();
+    if !t.starts_with('[') {
+        return None;
+    }
+    let orders: Vec<serde_json::Value> = serde_json::from_str(t).ok()?;
+    if orders.is_empty() || !orders.iter().all(|o| o.get("orderNumber").is_some()) {
+        return None;
+    }
+    let text = |v: Option<&serde_json::Value>| match v {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    // the columns of the CSV export, and the field each comes from
+    const ORDER: &[(&str, &str)] = &[
+        ("Order Number", "orderNumber"),
+        ("Order Date", "orderDate"),
+        ("Subtotal (Before Savings)", "subtotalBeforeSavings"),
+        ("Savings", "savings"),
+        ("Subtotal", "orderSubtotal"),
+        ("Delivery Charges", "deliveryCharges"),
+        ("3 Hours or Less Fee", "threeHoursOrLessFee"),
+        (
+            "Returned 3 Hours or Less Fee",
+            "returnedThreeHoursOrLessFee",
+        ),
+        ("Bag Fee", "bagFee"),
+        ("Tax", "tax"),
+        ("Tip", "tip"),
+        ("Refund", "refund"),
+        ("Order Total", "orderTotal"),
+        ("Payment Method", "paymentMethods"),
+        ("Payment Split", "paymentSplit"),
+        ("Fulfillment", "fulfillmentTypes"),
+        ("Store", "storeName"),
+    ];
+    const ITEM: &[(&str, &str)] = &[
+        ("Product Name", "productName"),
+        ("Quantity", "quantity"),
+        ("Price", "price"),
+        ("Delivery Status", "deliveryStatus"),
+        ("Price Each", "unitPrice"),
+        ("Category", "category"),
+        ("Walmart Item ID", "usItemId"),
+        ("Budget Category", "budgetCategory"),
+    ];
+    let own =
+        |names: &'static [(&'static str, &'static str)]| names.iter().map(|(h, _)| h.to_string());
+    let mut order_rows = vec![
+        own(ORDER)
+            .chain(["Order Type".into(), "Order Status".into()])
+            .collect::<Vec<_>>(),
+    ];
+    let mut item_rows = vec![
+        ["Order Number".to_string(), "Order Date".to_string()]
+            .into_iter()
+            .chain(own(ITEM))
+            .collect::<Vec<_>>(),
+    ];
+    for o in &orders {
+        let field = |k: &str| text(o.get(k));
+        let mut row: Vec<String> = ORDER.iter().map(|(_, k)| field(k)).collect();
+        // what was paid with each card, when the order says it in parts
+        if row[14].is_empty()
+            && let Some(parts) = o.get("paymentMethodDetails").and_then(|d| d.as_array())
+        {
+            row[14] = parts
+                .iter()
+                .filter_map(|p| {
+                    let amount = text(p.get("amount"));
+                    let who = [text(p.get("brand")), text(p.get("ending"))].join(" ");
+                    (!amount.is_empty()).then(|| format!("{}: {amount}", who.trim()))
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+        }
+        row.push(
+            if o.get("isInStore").and_then(|v| v.as_bool()) == Some(true) {
+                "In-store".into()
+            } else {
+                field("orderType")
+            },
+        );
+        row.push(match field("orderStatus") {
+            s if s.is_empty()
+                && o.get("noChargedItems").and_then(|v| v.as_bool()) == Some(true) =>
+            {
+                "Canceled".into()
+            }
+            s => s,
+        });
+        for item in o
+            .get("items")
+            .and_then(|i| i.as_array())
+            .into_iter()
+            .flatten()
+        {
+            item_rows.push(
+                [field("orderNumber"), field("orderDate")]
+                    .into_iter()
+                    .chain(ITEM.iter().map(|(_, k)| text(item.get(k))))
+                    .collect(),
+            );
+        }
+        order_rows.push(row);
+    }
+    Some((order_rows, item_rows))
+}
+
+/// Imports Walmart Invoice Exporter's JSON export (see json()): its orders and their items.
+pub fn import_json(
+    db: &mut Database,
+    file: &str,
+    orders: &[Vec<String>],
+    items: &[Vec<String>],
+) -> Result<String, String> {
+    let (lines, skipped) = dated(orders);
+    if lines.is_empty() {
+        return Err(format!("{file}: no Walmart orders found"));
+    }
+    let (item_lines, _) = dated(items);
+    let dates: Vec<&str> = lines.iter().map(|(_, _, d)| d.as_str()).collect();
+    let mut check = crate::import::Check {
+        format: "Walmart orders with their items (JSON of Walmart Invoice Exporter), known by its fields".into(),
+        account: "Walmart's files need no account".into(),
+        skipped_count: skipped.len(),
+        skipped: skipped.into_iter().take(20).collect(),
+        ..Default::default()
+    };
+    let mut ids = vec![];
+    db.write(|c| {
+        let orders_added = put(c, Kind::Orders, &orders[0], &lines, &mut check, &mut ids)?;
+        let total = check.money_out;
+        let items_added = put(c, Kind::Items, &items[0], &item_lines, &mut check, &mut ids)?;
+        check.money_out = total;
+        record(
+            c,
+            file,
+            "Walmart",
+            "Walmart orders",
+            &dates,
+            &ids,
+            orders_added + items_added,
+            &check,
+        )?;
+        Ok(check.message(&format!(
+            "Walmart: {orders_added} new of {} orders and {items_added} new of {} items in {file}",
+            lines.len(),
+            item_lines.len()
+        )))
+    })
+}
+
 /// Puts LINES (each with its order number and date) of a KIND of file whose header is HEAD
 /// into the database: each order or item added or brought up to date, and its id kept in IDS,
 /// with what it cost in CHECK. Says how many are new.
@@ -301,13 +470,42 @@ fn put(
                     .map_err(e)?;
                 }
                 Kind::Items => {
+                    let name = get(r, "product name");
+                    // a summary's item whose price is not known yet is left for the full export
+                    if get(r, "price").is_none() && get(r, "price each").is_none() {
+                        check.skipped_count += 1;
+                        if check.skipped.len() < 20 {
+                            check.skipped.push(format!(
+                                "an item of order {order} without a price: the full export has it"
+                            ));
+                        }
+                        continue;
+                    }
                     let item = get(r, "walmart item id")
-                        .or_else(|| get(r, "product name"))
+                        .or_else(|| name.clone())
                         .unwrap_or_default();
                     let same = format!("{order}|{item}");
                     let n = seen.entry(same.clone()).or_insert(0);
                     *n += 1;
-                    let key = digest(&format!("{same}|{}", *n - 1), 20);
+                    let n = *n;
+                    // the same line of the order from another export (which may not give the
+                    // item's id) is the same item
+                    let named = seen
+                        .entry(format!(
+                            "{order}|name|{}",
+                            name.as_deref().unwrap_or_default()
+                        ))
+                        .or_insert(0);
+                    *named += 1;
+                    let before: Option<String> = c
+                        .query_row(
+                            "SELECT item_key FROM order_items WHERE order_id = ?1 AND name = ?2 \
+                             ORDER BY rowid LIMIT 1 OFFSET ?3",
+                            params![order, name, *named as i64 - 1],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    let key = before.unwrap_or_else(|| digest(&format!("{same}|{}", n - 1), 20));
                     let quantity = get(r, "quantity")
                         .and_then(|q| parse_amount(&q))
                         .unwrap_or(1.0);
@@ -323,7 +521,6 @@ fn put(
                         .map_err(e)?;
                     ids.push(format!("i:{key}"));
                     check.money_out += price;
-                    let name = get(r, "product name");
                     c.execute(
                         "UPDATE order_items SET date = ?2, name = ?3, quantity = ?4, price = ?5, savings = ?6, \
                          source_category = ?7, budget = ?8, status = ?9, \
@@ -1083,6 +1280,239 @@ pub mod tests {
                 && html.contains("<option>Household</option>"),
             "{html}"
         );
+    }
+
+    #[test]
+    fn walmart_invoice_exporter_workbook_quick_export_and_json() {
+        let t = TempDir::new();
+        let ctx = t.ctx("correct horse battery staple");
+        let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
+        let done = |db: &mut Database, file: &str, data: &[u8]| match statement(
+            db,
+            file,
+            data,
+            &Target::Auto,
+            None,
+        ) {
+            Ok(Outcome::Done(m)) => m,
+            other => panic!("{file}: {:?}", other.err()),
+        };
+        // the combined workbook: an Orders sheet and an Items sheet that says Qty and Status
+        let book = crate::csv::tests::xlsx(&[
+            (
+                "Orders",
+                vec![
+                    vec![
+                        "Order Number",
+                        "Order Date",
+                        "Order Type",
+                        "Subtotal",
+                        "Tax",
+                        "Order Total",
+                        "Payment Split",
+                    ],
+                    vec![
+                        "5000001",
+                        "Mar 03, 2026",
+                        "Delivery",
+                        "9.00",
+                        "0.50",
+                        "9.50",
+                        "Card 0000: $6.00; Gift card 1111: $3.50",
+                    ],
+                ],
+            ),
+            (
+                "Items",
+                vec![
+                    vec![
+                        "Order Number",
+                        "Order Date",
+                        "Product Name",
+                        "Qty",
+                        "Price",
+                        "Status",
+                        "Walmart Item ID",
+                    ],
+                    vec![
+                        "5000001",
+                        "Mar 03, 2026",
+                        "Oat Drink, 64 fl oz",
+                        "2",
+                        "7.00",
+                        "Delivered",
+                        "901",
+                    ],
+                    vec![
+                        "5000001",
+                        "Mar 03, 2026",
+                        "Paper Towels, 6 Rolls",
+                        "1",
+                        "2.00",
+                        "Canceled",
+                        "902",
+                    ],
+                ],
+            ),
+        ]);
+        let m = done(&mut db, "Walmart_Orders.xlsx", &book);
+        assert!(
+            m.contains("1 new of 1 orders") && m.contains("2 new of 2 items"),
+            "{m}"
+        );
+        let items = |db: &Database| -> Vec<(String, f64, Option<String>)> {
+            db.conn
+                .prepare("SELECT name, quantity, status FROM order_items ORDER BY name")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            items(&db),
+            [
+                ("Oat Drink, 64 fl oz".into(), 2.0, Some("Delivered".into())),
+                ("Paper Towels, 6 Rolls".into(), 1.0, Some("Canceled".into()))
+            ]
+        );
+        // the parts of a split payment, apart by ";"
+        let split: String = db
+            .conn
+            .query_row("SELECT split FROM orders", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(crate::report::order_parts(9.5, Some(&split)), [6.0, 3.5]);
+
+        // the Quick Export: its items say Item and Qty, and have no id; one has no price yet
+        let quick = "Order Number,Order Date,Item,Qty,Price,Status\n\
+                     5000001,Mar 03 2026,\"Oat Drink, 64 fl oz\",2,7.00,Delivered\n\
+                     5000002,Mar 09 2026,Bananas,3,,Delivered\n";
+        let m = done(
+            &mut db,
+            "Walmart_Orders_Summary_Items.csv",
+            quick.as_bytes(),
+        );
+        assert!(
+            m.contains("0 new of 2 items") && m.contains("1 line could not be read"),
+            "{m}"
+        );
+        assert_eq!(items(&db).len(), 2, "the same item is not counted twice");
+
+        // the JSON export: orders with their items, and what each card paid
+        let json = r#"[{"orderNumber":"5000003","orderDate":"Apr 01, 2026","isInStore":true,"orderSubtotal":"$4.00",
+            "tax":"$0.20","orderTotal":"$4.20","storeName":"Store 7","paymentMethods":"Card - 0000",
+            "paymentMethodDetails":[{"brand":"Card","ending":"0000","amount":"$3.20"},{"brand":"Gift card","ending":"1111","amount":"$1.00"}],
+            "items":[{"productName":"Whole Milk, 1 Gallon","quantity":1,"price":"$4.00","deliveryStatus":"Purchased","usItemId":"903"}]}]"#;
+        let m = done(&mut db, "Walmart_Orders.json", json.as_bytes());
+        assert!(m.contains("1 new of 1 orders and 1 new of 1 items"), "{m}");
+        let order: (String, String, f64, String, String) = db
+            .conn
+            .query_row(
+                "SELECT date, type, total, store, split FROM orders WHERE order_id = '5000003'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            order,
+            (
+                "2026-04-01".into(),
+                "In-store".into(),
+                4.2,
+                "Store 7".into(),
+                "Card 0000: $3.20; Gift card 1111: $1.00".into()
+            )
+        );
+        assert_eq!(
+            done(&mut db, "again.json", json.as_bytes()),
+            "Walmart: 0 new of 1 orders and 0 new of 1 items in again.json"
+        );
+        assert!(super::json(r#"[{"a":1}]"#).is_none() && super::json("[1, 2]").is_none());
+    }
+
+    #[test]
+    fn facts_missed_items_and_csv_that_reads_back() {
+        use crate::report as rp;
+        let t = TempDir::new();
+        let ctx = t.ctx("correct horse battery staple");
+        let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
+        for (number, date, total) in [
+            ("6000001", "Jun 05, 2026", "5.00"),
+            ("6000002", "Jun 12, 2026", "8.00"),
+        ] {
+            statement(
+                &mut db,
+                "o.xlsx",
+                &order_xlsx(number, date, total),
+                &Target::Auto,
+                None,
+            )
+            .unwrap();
+        }
+        db.write(|c| {
+            c.execute(
+                "UPDATE order_items SET status = 'Canceled' WHERE order_id = '6000002' AND name LIKE 'Milk%'",
+                [],
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let f = rp::walmart_facts(&db.conn, "2026-01-01").unwrap();
+        assert_eq!((f.orders, f.average, f.items_each), (2, 6.5, 1.5), "{f:?}");
+        assert_eq!(
+            f.biggest,
+            Some(("6000002".into(), "2026-06-12".into(), 8.0))
+        );
+        // both on a Friday
+        assert_eq!(f.busiest, Some((5, 2)));
+        assert_eq!(f.most, Some(("Bananas, Each".into(), 2)));
+        let (by, latest) = rp::walmart_missed(&db.conn, "2026-01-01", 10).unwrap();
+        assert_eq!(by, [("Canceled".to_string(), 1, 3.5)]);
+        assert_eq!(
+            (latest[0].order.as_str(), latest[0].name.as_str()),
+            ("6000002", "Milk 1 gal")
+        );
+
+        // what is downloaded reads back the same
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+        let q = vec![("months".to_string(), "0".to_string())];
+        let orders = crate::web::walmart::walmart_csv(&db.conn, today, &q, "orders").unwrap();
+        let items = crate::web::walmart::walmart_csv(&db.conn, today, &q, "items").unwrap();
+        assert!(
+            orders.starts_with("Order Number,Order Date,Order Type,")
+                && orders.lines().count() == 3,
+            "{orders}"
+        );
+        assert_eq!(items.lines().count(), 5, "{items}");
+        let t2 = TempDir::new();
+        let ctx2 = t2.ctx("correct horse battery staple");
+        let mut again = Database::open(&ctx2, &mut Secrets::load(&ctx2).unwrap()).unwrap();
+        statement(
+            &mut again,
+            "orders.csv",
+            orders.as_bytes(),
+            &Target::Auto,
+            None,
+        )
+        .unwrap();
+        statement(
+            &mut again,
+            "items.csv",
+            items.as_bytes(),
+            &Target::Auto,
+            None,
+        )
+        .unwrap();
+        let sum =
+            |db: &Database, sql: &str| -> f64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        for sql in [
+            "SELECT SUM(total) FROM orders",
+            "SELECT SUM(price) FROM order_items",
+            "SELECT SUM(quantity) FROM order_items",
+            "SELECT COUNT(*) * 1.0 FROM order_items WHERE status = 'Canceled'",
+        ] {
+            assert_eq!(sum(&db, sql), sum(&again, sql), "{sql}");
+        }
     }
 
     #[test]

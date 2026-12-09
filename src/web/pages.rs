@@ -171,7 +171,7 @@ pub fn transactions_page(
         String::new()
     };
     let body = format!(
-        "<form method=get action='/tx' class=panel><div class=row>\
+        "<form method=get action='/tx' class=panel data-autoapply><div class=row>\
          <label>Account<select name=account><option value=''>All accounts</option>{accounts}</select></label>\
          <label>Period<select name=days>{periods}</select></label>\
          <label>Category<select name=category><option value=''>All categories</option>{cats}</select></label>\
@@ -400,7 +400,7 @@ pub fn spending_page(
     largest.sort_by(|a, b| b.amount.total_cmp(&a.amount));
     largest.truncate(10);
     let body = format!(
-        "<form method=get action='/spending' class=panel><div class=row><label>Period<select name=period>{options}\
+        "<form method=get action='/spending' class=panel data-autoapply><div class=row><label>Period<select name=period>{options}\
          </select></label><button>Show</button></div></form>\
          <section class=panel><h2>By category</h2><div class=wrap><table><tr><th>Category</th><th class=n>Spent</th>\
          <th class=n>{}</th><th>The last 12 months</th></tr>{rows}</table></div></section>\
@@ -469,7 +469,7 @@ pub fn merchants_page(
             );
         }
         rows += &format!(
-            "<tr><td><a href='/tx?q={}'>{}</a><span class=sub>{} charge{}, the last on {}{}</span></td><td>{}</td>\
+            "<tr><td><a href='/tx?q={}'>{}</a><span class=sub>{} charge{}, the last on {}{}</span></td><td class=spk>{}</td>\
              <td class=n>{}<span class=sub>{} each</span></td><td><select name='c:{}' aria-label='Category of {}'>\
              {options}</select>{}</td></tr>",
             esc(&p.words.replace(' ', "+")),
@@ -495,11 +495,11 @@ pub fn merchants_page(
         );
     }
     let body = format!(
-        "<form method=get action='/merchants' class=panel><div class=row><label>Period<select name=months>{periods}\
+        "<form method=get action='/merchants' class=panel data-autoapply><div class=row><label>Period<select name=months>{periods}\
          </select></label><label>Name<input name=q value='{}' placeholder='Optional'></label><button>Show</button></div>\
-         </form><form method=post action='/merchants' class=panel><input type=hidden name=back value='{}'>\
-         <div class=wrap><table><tr><th>Payee</th><th>By month</th><th class=n>Spent</th><th>Category</th></tr>{rows}\
-         </table></div><div class=savebar><button>Save categories</button><span class=mut>{} shown{}</span></div></form>",
+         </form><form method=post action='/merchants' class=panel data-autosave><input type=hidden name=back value='{}'>\
+         <div class=wrap><table><tr><th>Payee</th><th class=spk>By month</th><th class=n>Spent</th><th>Category</th></tr>{rows}\
+         </table></div><div class=savebar><button class=save>Save categories</button><span class=mut>{} shown{}</span></div></form>",
         esc(param(q, "q")),
         esc(&format!(
             "months={months}&q={}",

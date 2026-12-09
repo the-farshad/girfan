@@ -4,7 +4,7 @@
 //! stored positive for money going out, so OFX amounts (negative for money going out) change
 //! sign.
 
-use crate::import::{classify, record};
+use crate::import::{Target, classify, record};
 use crate::store::Database;
 use crate::util::{digest, now};
 use regex::Regex;
@@ -102,19 +102,88 @@ pub fn parse(text: &str) -> Statement {
     }
 }
 
-/// Adds the OFX statement TEXT, from FILE, to the database: (account name, new transactions,
-/// transactions, what girfan found in it).
+/// The account the OFX statement ST of FILE goes to: the one TARGET names, else the one this
+/// card's files went to before, else an account whose name is in the bank's or file's name (and
+/// whose last digits, if known, are the file's), else one of its own. (account id, the name to
+/// give it, how it was found.)
+fn account_for(
+    c: &rusqlite::Connection,
+    st: &Statement,
+    stem: &str,
+    mask: &str,
+    target: &Target,
+) -> Result<(String, Option<String>, &'static str), String> {
+    let own = format!("ofx:{}", digest(&format!("{}|{}", st.org, st.account), 16));
+    let exists = |id: &str| {
+        c.query_row("SELECT 1 FROM accounts WHERE account_id = ?1", [id], |_| {
+            Ok(())
+        })
+        .is_ok()
+    };
+    Ok(match target {
+        Target::Account(id) if exists(id) => (id.clone(), None, "chosen for the file"),
+        Target::Account(_) => return Err("no such account".into()),
+        Target::Named(n) => match crate::import::account_named(c, n) {
+            Some(id) => (id, None, "given by name"),
+            None => (
+                own,
+                Some(n.trim().to_string()),
+                "a new account, named as given",
+            ),
+        },
+        Target::New { name, .. } => (
+            crate::import::account_id(name),
+            Some(name.trim().to_string()),
+            "a new account, made for the file",
+        ),
+        Target::Auto => {
+            let before: Option<String> = c
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    [format!("ofx_account:{own}")],
+                    |r| r.get(0),
+                )
+                .ok()
+                .filter(|id: &String| exists(id));
+            let other_digits = |id: &String| {
+                c.query_row(
+                    "SELECT 1 FROM accounts WHERE account_id = ?1 AND COALESCE(mask, '') NOT IN ('', ?2)",
+                    [id, mask],
+                    |_| Ok(()),
+                )
+                .is_ok()
+            };
+            if let Some(id) = before {
+                (id, None, "the account this card's files went to before")
+            } else if exists(&own) {
+                (own, None, "the account number in the file")
+            } else if let Some(id) = crate::import::named_in(c, &format!("{} {stem}", st.org))
+                .filter(|id| !id.starts_with("ofx:") && !other_digits(id))
+            {
+                (id, None, "its name is in the bank's or the file's name")
+            } else {
+                (
+                    own,
+                    None,
+                    "a new account for the account number in the file",
+                )
+            }
+        }
+    })
+}
+
+/// Adds the OFX statement TEXT, from FILE, to the account TARGET tells (see account_for()):
+/// (account name, new transactions, transactions, what girfan found in it).
 pub fn import(
     db: &mut Database,
     file: &str,
     text: &str,
-    name: Option<&str>,
+    target: &Target,
 ) -> Result<(String, usize, usize, crate::import::Check), String> {
     let st = parse(text);
     if st.txns.is_empty() && st.balance.is_none() {
         return Err(format!("{file}: no OFX transactions or balance found"));
     }
-    let account_id = format!("ofx:{}", digest(&format!("{}|{}", st.org, st.account), 16));
     let stem = Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -129,13 +198,23 @@ pub fn import(
         .rev()
         .collect();
     db.write(|c| {
-        let old: Option<String> = c.query_row("SELECT name FROM accounts WHERE account_id = ?1", [&account_id], |r| r.get(0)).ok();
-        // keep an earlier name unless a new one is given
-        let shown = name.map(String::from).or(old).or_else(|| Some(st.org.clone()).filter(|o| !o.is_empty())).unwrap_or(stem);
-        c.execute("INSERT OR REPLACE INTO accounts (account_id, item_id, institution, name, mask, type, current, updated) \
-                   VALUES (?1, NULL, ?2, ?2, ?3, ?4, ?5, ?6)",
-                  params![account_id, shown, Some(mask).filter(|m| !m.is_empty()), if st.card { "credit" } else { "depository" },
-                          st.balance, now()])
+        let (account_id, name, how) = account_for(c, &st, &stem, &mask, target).map_err(|e| format!("{file}: {e}"))?;
+        // an account kept: its name and last digits stay, unless a name is given
+        let new_name = name.clone().or_else(|| Some(st.org.clone()).filter(|o| !o.is_empty())).unwrap_or(stem.clone());
+        c.execute("INSERT INTO accounts (account_id, institution, name, mask, type, current, updated) \
+                   VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6) \
+                   ON CONFLICT (account_id) DO UPDATE SET name = COALESCE(?7, name), mask = COALESCE(mask, excluded.mask), \
+                   type = excluded.type, current = COALESCE(excluded.current, current), updated = excluded.updated",
+                  params![account_id, new_name, Some(&mask).filter(|m| !m.is_empty()), if st.card { "credit" } else { "depository" },
+                          st.balance, now(), name])
+            .map_err(|e| e.to_string())?;
+        // the next file of this card goes to the same account
+        let own = format!("ofx:{}", digest(&format!("{}|{}", st.org, st.account), 16));
+        if account_id != own {
+            c.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![format!("ofx_account:{own}"), account_id])
+                .map_err(|e| e.to_string())?;
+        }
+        let shown: String = c.query_row("SELECT COALESCE(name, '') FROM accounts WHERE account_id = ?1", [&account_id], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         let dates: Vec<&str> = st.txns.iter().map(|t| t.date.as_str()).collect();
         let mut check = crate::import::Check {
@@ -145,7 +224,7 @@ pub fn import(
                     .extension()
                     .map_or("OFX".into(), |x| x.to_string_lossy().to_uppercase())
             ),
-            account: "the account number in the file".into(),
+            account: how.into(),
             warnings: crate::import::warnings(&dates),
             ..Default::default()
         };
@@ -218,18 +297,108 @@ DATA:OFXSGML
     }
 
     #[test]
+    fn an_ofx_file_goes_to_the_account_chosen_or_named_after_its_card() {
+        let t = TempDir::new();
+        let ctx = t.ctx("correct horse battery staple");
+        let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
+        let apple = crate::import::account_id("Apple");
+        let other = crate::import::account_id("Travel");
+        db.write(|c| {
+            c.execute_batch(&format!(
+                "INSERT INTO accounts (account_id, institution, name, type) VALUES \
+                 ('{apple}', 'Apple', 'Apple', 'credit'), ('{other}', 'Travel', 'Travel', 'credit');"
+            ))
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let to = |db: &mut Database, file: &str, text: &str, target: &Target| {
+            import(db, file, text, target).map(|r| (r.0, r.1, r.3.account))
+        };
+        let accounts = |db: &Database| -> i64 {
+            db.conn
+                .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+                .unwrap()
+        };
+        // the card's account, by the bank's name ("Apple Card"), takes the file's last digits
+        assert_eq!(
+            to(&mut db, "export.ofx", CARD_OFX, &Target::Auto),
+            Ok((
+                "Apple".into(),
+                2,
+                "its name is in the bank's or the file's name".into()
+            ))
+        );
+        assert_eq!(accounts(&db), 2);
+        // and keeps the next files of the card
+        assert_eq!(
+            to(&mut db, "export.ofx", CARD_OFX, &Target::Auto),
+            Ok((
+                "Apple".into(),
+                0,
+                "the account this card's files went to before".into()
+            ))
+        );
+        // another card of the same bank, with other last digits, gets an account of its own
+        let second = CARD_OFX
+            .replace("123456789012", "999988887777")
+            .replace("<FITID>A", "<FITID>Z");
+        assert_eq!(
+            to(&mut db, "second.ofx", &second, &Target::Auto).map(|r| r.0),
+            Ok("Apple Card".into())
+        );
+        assert_eq!(accounts(&db), 3);
+        // an account chosen on the Import page, or named by the inbox folder, is used
+        assert_eq!(
+            to(
+                &mut db,
+                "second.ofx",
+                &second,
+                &Target::Account(other.clone())
+            )
+            .map(|r| (r.0, r.1)),
+            Ok(("Travel".into(), 2))
+        );
+        assert_eq!(
+            to(&mut db, "second.ofx", &second, &Target::Auto).map(|r| r.0),
+            Ok("Travel".into())
+        );
+        assert_eq!(
+            to(
+                &mut db,
+                "export.ofx",
+                CARD_OFX,
+                &Target::Named("apple".into())
+            )
+            .map(|r| (r.0, r.1)),
+            Ok(("Apple".into(), 0))
+        );
+        assert!(to(&mut db, "x.ofx", CARD_OFX, &Target::Account("none".into())).is_err());
+        // deleting the account forgets where the card's files went
+        crate::import::delete_account(&mut db, &other).unwrap();
+        let kept: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key LIKE 'ofx_account:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1);
+    }
+
+    #[test]
     fn import_is_idempotent_and_marks_card_payments() {
         let t = TempDir::new();
         let ctx = t.ctx("correct horse battery staple");
         let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
         assert_eq!(
-            import(&mut db, "apple.ofx", CARD_OFX, None)
+            import(&mut db, "apple.ofx", CARD_OFX, &Target::Auto)
                 .map(|r| (r.0, r.1, r.2))
                 .unwrap(),
             ("Apple Card".into(), 2, 2)
         );
         assert_eq!(
-            import(&mut db, "apple.ofx", CARD_OFX, None)
+            import(&mut db, "apple.ofx", CARD_OFX, &Target::Auto)
                 .map(|r| (r.0, r.1, r.2))
                 .unwrap(),
             ("Apple Card".into(), 0, 2)

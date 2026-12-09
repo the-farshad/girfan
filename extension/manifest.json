@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "girfan: send bank downloads",
+  "version": "0.1.0",
+  "description": "Sends the statements and exports you download from your bank's website to girfan on your computer.",
+  "permissions": ["downloads", "storage"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["shared.js", "background.js"]
+  },
+  "action": {
+    "default_title": "girfan",
+    "default_popup": "popup.html"
+  },
+  "browser_specific_settings": {
+    "gecko": { "id": "girfan-extension@localhost", "strict_min_version": "128.0" }
+  }
+}

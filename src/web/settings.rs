@@ -6,16 +6,29 @@ use super::*;
 /// An account: id, name, last digits, kind, transactions.
 type Row = (String, String, Option<String>, Option<String>, i64);
 
-pub(super) fn settings_page(c: &Connection, flash: &str) -> rusqlite::Result<String> {
+/// The form that deletes all data.
+const ERASE: &str = "<section class=panel><h2>Delete all data</h2><p class=mut>Deletes every account, \
+    transaction, imported file, Walmart order and item, and your category rules and choices. Your passphrase, \
+    theme and alert limits stay. Accounts listed in your accounts file come back, empty. This cannot be undone.</p>\
+    <form method=post action='/settings/erase'><div class=row><label>Type DELETE to confirm<input name=confirm \
+    autocomplete=off required pattern='DELETE'></label><button class=danger>Delete all data</button></div></form>\
+    </section>";
+
+pub(super) fn settings_page(
+    c: &Connection,
+    host: &str,
+    downloads: Option<&Path>,
+    flash: &str,
+) -> rusqlite::Result<String> {
     let big = rp::setting(c, "big_charge", rp::BIG_CHARGE);
     let due = rp::setting(c, "due_days", rp::DUE_DAYS);
     let alerts = format!(
-        "<section class=panel><h2>Alerts</h2><form method=post action='/settings'><div class=row>\
+        "<section class=panel><h2>Alerts</h2><form method=post action='/settings' data-autosave><div class=row>\
          <label class=short>A large charge is at least (dollars)<input name=big_charge inputmode=decimal required value='{}'></label>\
          <label class=short>Card payment reminder (days before it is due)<input name=due_days inputmode=numeric required value='{}'>\
          </label></div><p class=mut>The overview shows charges this large from the last 7 days, except bills and \
          subscriptions of their usual amount, and each card's payment from this many days before it is due.</p>\
-         <button>Save alerts</button></form></section>",
+         <button class=save>Save alerts</button></form></section>",
         esc(format!("{big:.2}").trim_end_matches(".00")),
         due
     );
@@ -69,13 +82,13 @@ pub(super) fn settings_page(c: &Connection, flash: &str) -> rusqlite::Result<Str
             })
             .collect();
         format!(
-            "<form method=post action='/settings/accounts'><div class=wrap><table><tr><th>Account</th><th>Kind</th></tr>\
+            "<form method=post action='/settings/accounts' data-autosave><div class=wrap><table><tr><th>Account</th><th>Kind</th></tr>\
              {rows}</table></div><p class=mut>A credit card's balance is money you owe, and payments to it are not \
              spending. To delete an account, open it on the <a href='/accounts'>Accounts</a> page.</p>{}</form>",
             if accounts.iter().all(|a| import::in_accounts_file(&a.1)) {
                 ""
             } else {
-                "<button>Save accounts</button>"
+                "<button class=save>Save accounts</button>"
             }
         )
     };
@@ -93,18 +106,29 @@ pub(super) fn settings_page(c: &Connection, flash: &str) -> rusqlite::Result<Str
         })
         .collect();
     let looks = format!(
-        "<section class=panel><h2>Theme</h2><form method=post action='/settings/theme'><fieldset>\
+        "<section class=panel><h2>Theme</h2><form method=post action='/settings/theme' data-autosave><fieldset>\
          <legend>The colors of every page</legend><div class=themes>{choices}</div></fieldset>\
-         <button>Use this theme</button></form></section>"
+         <button class=save>Use this theme</button></form></section>"
     );
     let head = "<h1>Settings</h1><p class=lead>The look of the pages, the alerts on the overview, and your accounts.</p>";
     Ok(page(
         "/settings",
         "girfan · settings",
         head,
-        &format!("{looks}{alerts}<section class=panel><h2>Accounts</h2>{body}</section>"),
+        &format!(
+            "{looks}{alerts}<section class=panel><h2>Accounts</h2>{body}</section>{}{ERASE}",
+            super::api::section(c, host, downloads)
+        ),
         flash,
     ))
+}
+
+/// Deletes all data when FORM confirms it; says what was deleted, or why not.
+pub(super) fn erase(db: &mut Database, form: &[(String, String)]) -> String {
+    if param(form, "confirm") != "DELETE" {
+        return "Nothing deleted: type DELETE to confirm.".into();
+    }
+    import::delete_all(db).unwrap_or_else(|e| e)
 }
 
 /// Saves the theme of FORM; says what was saved, or what is wrong.

@@ -85,13 +85,14 @@ pub fn import_page(
         );
     }
     b += &format!(
-        "<section class=panel><form method=post action='/import' enctype='multipart/form-data'><div class=row>\
+        "<section class=panel><form method=post action='/import' enctype='multipart/form-data' data-upload={UPLOAD_PART}><div class=row>\
          <label>Files<input type=file name=files multiple required accept='.csv,.xlsx,.xls,.ods,.ofx,.qfx,.qbo,.pdf'></label>{}</div>\
          <p class=mut>girfan finds each file's account: an account whose name is in the file's name or title, \
          the account the same columns went to last time, or the card of an export it knows. OFX, QFX and QBO files \
          name their account, a PDF statement goes to the account with its last digits, and Walmart's files need \
          none. When it cannot tell, it asks.</p>\
-         <div class=actions><button>Import files</button></div></form></section>\
+         <div class=actions><button>Import files</button></div><div class=progress><progress value=0></progress>\
+         <span class=progress-note></span></div></form></section>\
          <section><h2>Inbox folder</h2><p class=mut>Files put in <code>{}</code> are read when girfan starts and \
          every minute while it is unlocked, then deleted. A CSV file whose account girfan cannot tell goes in a folder named after its account.</p></section>",
         account_choice(c, &Target::Auto)?,

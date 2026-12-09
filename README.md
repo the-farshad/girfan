@@ -13,7 +13,8 @@ disk. It has a dashboard in the terminal and the same dashboard as a local web p
   comes next, and which have stopped
 - Transactions across all accounts, by month, with search
 - Walmart orders: by category, item and store, what each thing cost every time you bought
-  it, how prices changed, and the card charge that paid for each order
+  it, how prices changed, what came canceled or unavailable, and the card charge that paid
+  for each order
 - Balances and net worth, where the statement files give balances (OFX, QFX and QBO do)
 - Alerts: large charges, and subscriptions whose price went up
 
@@ -24,7 +25,10 @@ disk. It has a dashboard in the terminal and the same dashboard as a local web p
 - The database is opened in memory only and saved encrypted (AES-256-GCM). Its key is in a
   file encrypted with your passphrase (scrypt). Files are readable by you only.
 - The web page listens on 127.0.0.1 only, while it runs, and needs a one-time address. It
-  loads nothing from outside.
+  loads nothing from outside. Its one script, served by girfan itself, saves a choice as you
+  make it and sends many files in parts; every page works without it.
+- The browser extension (see below) tells girfan only the names of the files you download
+  from your bank's sites, with a pairing code; girfan reads them from your downloads folder.
 
 ## Install
 
@@ -76,7 +80,8 @@ Other commands: `tx` (search transactions), `banks` (your accounts), `set big-ch
 `set due-days` for the alerts, and `check` and `pdf-layout` (see Checking files below). Run `girfan help` for details. The Settings page of the web
 dashboard sets the alerts too, whether each account is a bank account or a credit card, and
 the theme of the pages: Denim, Sage, Night, Plum or Ocean, or Automatic (Denim, or Night when
-your device is set to dark).
+your device is set to dark). A choice there, on the Merchants page or on an item's page is
+saved as you make it. On a phone, the pages used most are along the bottom of the screen.
 
 ## Statement files
 
@@ -84,10 +89,13 @@ girfan reads the statement files banks let you download: OFX, QFX and QBO (such 
 Card's export from the Wallet app), CSV, spreadsheets (xlsx, xls and ods: each sheet with a line
 of columns is read as a CSV file would be), and PDF statements. Prefer OFX, QFX or QBO where your
 bank offers them: they name the account and give each transaction an id, so files that
-overlap add nothing twice. CSV files and PDF statements carry no ids; girfan tells their
+overlap add nothing twice. Such a file goes to the account you choose, else to the account
+its card's files went to before, else to an account whose name is in the bank's or the file's
+name (when that account's last digits, if known, are the file's), else to a new account. CSV files and PDF statements carry no ids; girfan tells their
 transactions apart by date, amount and description.
 
-- **Import page:** `girfan web`, then Import, and choose files. The first CSV file with new
+- **Import page:** `girfan web`, then Import, and choose files, as many as you like: they go
+  in parts, with a bar that shows how far it got. The first CSV file with new
   columns shows its first lines and asks which column is the date, description, amount, and
   so on; later files with the same columns are read directly.
 - **Inbox:** put files in `~/.local/share/girfan/inbox/`. girfan reads them whenever it
@@ -103,7 +111,10 @@ card, or a new account for it. When none of these tells, the Import page asks. C
 account on the Import page sends the files there instead.
 - **Walmart:** the order and item CSV files of Walmart's data export are known by their
   columns, and so is the file Walmart lets you download for each order (xlsx: its items, then
-  its details). An order's own file adds its items, and the order itself when the orders export
+  its details). So are the exports of the Walmart Invoice Exporter browser extension: its CSV
+  files, its Excel workbook (an Orders and an Items sheet), its Quick Export and its JSON; an
+  item already read from another of them is not counted twice, and a Quick Export item without
+  a price yet is left for the full export. An order's own file adds its items, and the order itself when the orders export
   does not have it. The Walmart page shows what you bought, by month, category, item and store; it adds
   nothing to your spending, since your card statements already hold those charges. Names,
   addresses, delivery notes, tracking numbers and receipt barcodes are not read.
@@ -117,6 +128,11 @@ account on the Import page sends the files there instead.
     holds for every purchase of that item, earlier and later.
   - "Prices you paid" compares, each month, what you paid for things you had bought
     before with the first price you paid for them.
+  - "At a glance": what an order cost on average, the biggest order, the day of the week
+    you order most, and what you buy most often. "Not as ordered": the items canceled,
+    returned, refunded, unavailable or substituted, and what they cost.
+  - The orders and their items of the period shown download as CSV files with the columns
+    Walmart Invoice Exporter uses, which girfan reads back. Each order prints as a receipt.
   - Each order opens its items, what its total is made of, and the card charge that paid
     for it: a Walmart charge of the same amount from 3 days before the order to 10 days
     after, or, for an order paid in parts, of each card's part. Walmart charges on the
@@ -173,6 +189,24 @@ the same for PDF statements alone, with the layout of each.
 Uploaded files are held in memory only until they are read. The Import page lists every file
 imported, with its account, period and number of new transactions.
 
+## Browser extension
+
+The `extension` folder holds girfan's browser extension for Chrome, Edge and Firefox. When a
+statement or export you download from one of your bank's sites finishes downloading, it tells
+girfan the file's name, and girfan reads the file from your downloads folder and imports it,
+as if you had chosen it on the Import page. Your bank logins stay in your browser.
+
+1. Load the folder as an unpacked extension (Chrome and Edge: Extensions, Developer mode,
+   Load unpacked; Firefox: about:debugging, This Firefox, Load Temporary Add-on).
+2. In girfan's Settings, make a pairing code. In the extension, type girfan's address (shown
+   next to the code), the code, and your bank's sites, one per line (Capital One, Discover and
+   Apple Card are there to begin with; add your credit union's).
+3. girfan reads the files from `GIRFAN_DOWNLOADS`, else from `~/Downloads`. With Docker, that
+   folder is mounted read-only.
+
+The extension's button shows each account's newest transaction, the ones whose newer files
+are due, and the files it sent lately.
+
 ## Recurring charges
 
 The Recurring page lists the charges that come back on a schedule: weekly, every two weeks,
@@ -191,7 +225,9 @@ amount is not reported as a large charge, and a subscription whose price went up
 
 ## Data
 
-Data is kept in `~/.local/share/girfan/` (or `$XDG_DATA_HOME/girfan/`). For unattended imports,
+Data is kept in `~/.local/share/girfan/` (or `$XDG_DATA_HOME/girfan/`). Settings, Delete all
+data, erases every account, transaction, imported file and Walmart order, and your category
+rules and choices; the passphrase, the theme and the alert limits stay. For unattended imports,
 `GIRFAN_PASSPHRASE_FILE` names a file holding the passphrase; anyone who can read that file
 can unlock your secrets.
 

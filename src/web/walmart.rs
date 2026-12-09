@@ -153,8 +153,9 @@ pub(crate) fn walmart_page(
     };
     let first: Option<String> = c.query_row("SELECT MIN(date) FROM orders", [], |r| r.get(0))?;
     let Some(first) = first.and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()) else {
-        let body = "<section class='panel empty'><h2>No Walmart orders yet</h2><p>Import the order and item CSV files \
-                    of Walmart's data export, and this page shows what you bought, where, and how prices changed.</p>\
+        let body = "<section class='panel empty'><h2>No Walmart orders yet</h2><p>Import the file Walmart lets you \
+                    download for each order (xlsx), or the order and item files of Walmart's data export, and this page \
+                    shows what you bought, where, and how prices changed. You can choose all the files at once.</p>\
                     <a class=button href='/import'>Import files</a></section>";
         return Ok(page(
             "/walmart",
@@ -447,7 +448,7 @@ pub(crate) fn walmart_page(
         format!("<p class=mut>Nothing bought again at another price, {period}.</p>")
     } else {
         format!(
-            "<div class=wrap><table><tr><th>Item</th><th>Its price</th><th class=n>First</th><th class=n>Latest</th>\
+            "<div class=wrap><table><tr><th>Item</th><th class=spk>Its price</th><th class=n>First</th><th class=n>Latest</th>\
              <th class=n>Change</th></tr>{prices}</table></div>"
         )
     };
@@ -455,9 +456,19 @@ pub(crate) fn walmart_page(
         "<section class=panel><h2>Prices you paid</h2>{index_chart}<h3>Things whose price changed</h3>\
          <p class=mut>The price is for one; the largest change first.</p>{prices}</section>"
     );
+    if shop == Shop::default() {
+        b += &facts_and_missed(c, today, &since, &period)?;
+    }
     let orders = rp::walmart_orders(c, &shop, 15)?;
+    let span = if months == 12 {
+        String::new()
+    } else {
+        format!("?months={months}")
+    };
     b += &format!(
-        "<section class=panel><h2>Latest orders</h2>{}</section>",
+        "<section class=panel><h2>Latest orders</h2>{}<p class=mut>Download the orders, {period}, with the columns \
+         Walmart Invoice Exporter uses: <a href='/walmart/orders.csv{span}'>orders (CSV)</a>, \
+         <a href='/walmart/items.csv{span}'>their items (CSV)</a>.</p></section>",
         order_table(&orders, today)
     );
     Ok(page(
@@ -467,6 +478,184 @@ pub(crate) fn walmart_page(
         &b,
         flash,
     ))
+}
+
+/// What stands out among the orders since SINCE, and the items not had as ordered.
+fn facts_and_missed(
+    c: &Connection,
+    today: NaiveDate,
+    since: &str,
+    period: &str,
+) -> rusqlite::Result<String> {
+    let f = rp::walmart_facts(c, since)?;
+    if f.orders == 0 {
+        return Ok(String::new());
+    }
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let mut facts = format!(
+        "<tr><td>An order, on average</td><td class=n>{}<span class=sub>{:.1} things</span></td></tr>",
+        esc(&money(Some(f.average), false)),
+        f.items_each
+    );
+    if let Some((id, date, total)) = &f.biggest {
+        facts += &format!(
+            "<tr><td>The biggest order</td><td class=n><a href='{}'>{}</a><span class=sub>{}</span></td></tr>",
+            esc(&order_link(id)),
+            esc(&money(Some(*total), false)),
+            esc(&day(date, today))
+        );
+    }
+    if let Some((d, n)) = f.busiest {
+        facts += &format!(
+            "<tr><td>The day you order most</td><td class=n>{}<span class=sub>{n} of {} orders</span></td></tr>",
+            DAYS[d as usize % 7],
+            f.orders
+        );
+    }
+    if let Some((name, n)) = &f.most {
+        facts += &format!(
+            "<tr><td>Bought most often</td><td class=n><a href='{}'>{}</a><span class=sub>in {n} orders</span></td></tr>",
+            esc(&item_link(name)),
+            esc(name)
+        );
+    }
+    let (by, latest) = rp::walmart_missed(c, since, 12)?;
+    let missed = if by.is_empty() {
+        format!("<p class=mut>Every item came as ordered, {period}.</p>")
+    } else {
+        let kinds: String = by
+            .iter()
+            .map(|(status, n, cost)| {
+                format!(
+                    "<tr><td>{}</td><td class=n>{n}</td><td class=n>{}</td></tr>",
+                    esc(status),
+                    esc(&money(Some(*cost), false))
+                )
+            })
+            .collect();
+        let items: String = latest
+            .iter()
+            .map(|m| {
+                format!(
+                    "<tr class=go><td class=date>{}</td><td><a class=open href='{}'>{}</a><span class=sub>{}</span></td>\
+                     <td class=n>{}</td></tr>",
+                    esc(&day(&m.date, today)),
+                    esc(&order_link(&m.order)),
+                    esc(&m.name),
+                    esc(&m.status),
+                    esc(&money(Some(m.price), false))
+                )
+            })
+            .collect();
+        format!(
+            "<table><tr><th>As it ended</th><th class=n>Items</th><th class=n>Their price</th></tr>{kinds}</table>\
+             <h3>The latest</h3><div class=wrap><table>{items}</table></div>"
+        )
+    };
+    Ok(format!(
+        "<div class=two><section class=panel><h2>At a glance</h2><p class=mut>The orders {period}.</p>\
+         <table>{facts}</table></section><section class=panel><h2>Not as ordered</h2><p class=mut>Items canceled, \
+         returned, refunded, unavailable or substituted, {period}.</p>{missed}</section></div>"
+    ))
+}
+
+/// Walmart's orders (WHAT "orders") or their items ("items") of the period Q asks for, as a CSV
+/// file with the columns of Walmart Invoice Exporter's export, which girfan reads back.
+pub(crate) fn walmart_csv(
+    c: &Connection,
+    today: NaiveDate,
+    q: &[(String, String)],
+    what: &str,
+) -> rusqlite::Result<String> {
+    let months = param(q, "months").parse::<usize>().unwrap_or(12);
+    let since = if months == 0 {
+        String::new()
+    } else {
+        months_before(today, months).to_string()
+    };
+    // a cell as CSV, kept from being read as a formula by a spreadsheet
+    let cell = |s: &str| {
+        let s = if s.starts_with(['=', '+', '-', '@']) {
+            format!("'{s}")
+        } else {
+            s.to_string()
+        };
+        if s.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s
+        }
+    };
+    let amount = |v: Option<f64>| v.map(|v| format!("{v:.2}")).unwrap_or_default();
+    let mut out = String::new();
+    if what == "orders" {
+        out += "Order Number,Order Date,Order Type,Subtotal,Savings,Delivery Charges,Tax,Tip,Refund,Order Total,\
+                Payment Method,Payment Split,Fulfillment,Order Status,Store\n";
+        let mut st = c.prepare(
+            "SELECT order_id, date, type, subtotal, savings, fees, tax, tip, refund, total, payment, split, \
+             fulfillment, status, store FROM orders WHERE date >= ?1 ORDER BY date, order_id",
+        )?;
+        let mut rows = st.query([&since])?;
+        while let Some(r) = rows.next()? {
+            let text = |i: usize| -> rusqlite::Result<String> {
+                Ok(cell(&r.get::<_, Option<String>>(i)?.unwrap_or_default()))
+            };
+            let num = |i: usize| -> rusqlite::Result<String> { Ok(amount(r.get(i)?)) };
+            out += &[
+                text(0)?,
+                text(1)?,
+                text(2)?,
+                num(3)?,
+                num(4)?,
+                num(5)?,
+                num(6)?,
+                num(7)?,
+                num(8)?,
+                num(9)?,
+                text(10)?,
+                text(11)?,
+                text(12)?,
+                text(13)?,
+                text(14)?,
+            ]
+            .join(",");
+            out += "\n";
+        }
+    } else {
+        out += "Order Number,Order Date,Product Name,Quantity,Price,Delivery Status,Category,Savings\n";
+        let mut st = c.prepare(
+            "SELECT order_id, date, name, quantity, price, status, category, savings FROM order_items \
+             WHERE date >= ?1 ORDER BY date, order_id, rowid",
+        )?;
+        let mut rows = st.query([&since])?;
+        while let Some(r) = rows.next()? {
+            let text = |i: usize| -> rusqlite::Result<String> {
+                Ok(cell(&r.get::<_, Option<String>>(i)?.unwrap_or_default()))
+            };
+            let quantity: Option<f64> = r.get(3)?;
+            out += &[
+                text(0)?,
+                text(1)?,
+                text(2)?,
+                quantity.map(count).unwrap_or_default(),
+                amount(r.get(4)?),
+                text(5)?,
+                text(6)?,
+                amount(r.get(7)?),
+            ]
+            .join(",");
+            out += "\n";
+        }
+    }
+    Ok(out)
 }
 
 /// The page of one item: its price each time it was bought, and what it cost each month.
@@ -630,10 +819,10 @@ fn category_form(c: &Connection, name: &str, category: &str) -> rusqlite::Result
         );
     }
     Ok(format!(
-        "<form method=post action='/walmart/item' class=panel><h2>Category</h2><p class=mut>{} The category you \
+        "<form method=post action='/walmart/item' class=panel data-autosave><h2>Category</h2><p class=mut>{} The category you \
          choose holds for every purchase of it, earlier and later.</p><input type=hidden name=name value='{}'>\
          <div class=row><label>Category<select name=category>{options}</select></label>\
-         <button>Save category</button></div></form>",
+         <button class=save>Save category</button></div></form>",
         esc(&how),
         esc(name)
     ))
@@ -709,7 +898,8 @@ pub(crate) fn walmart_order_page(
     let head = format!(
         "<h1>Walmart order of {}</h1><p class=lead>{} at <a href='{}'>{}</a>; order {}{}.</p><div class=figs>\
          <div class=fig><span>Total</span><b>{}</b><small>{} item{}</small></div>\
-         <div class=fig><span>Saved</span><b>{}</b><small>tax {}</small></div>{charge}</div>",
+         <div class=fig><span>Saved</span><b>{}</b><small>tax {}</small></div>{charge}</div>\
+         <p class=actions><button class='quiet print' type=button data-print>Print receipt</button></p>",
         esc(&day(&o.date, today)),
         esc(&kind),
         esc(&walmart_link(

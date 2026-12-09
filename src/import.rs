@@ -460,6 +460,51 @@ pub fn delete_import(db: &mut Database, id: i64) -> Result<String, String> {
     })
 }
 
+/// The settings that are not data: the theme, the limits of the alerts, and the browser
+/// extension's pairing code.
+const KEPT_SETTINGS: &str = "'theme', 'big_charge', 'due_days', 'extension_code'";
+
+/// Erases all data: every account, transaction, imported file, Walmart order and item, and
+/// category rule and choice, and what girfan learned of files (their columns, where they went).
+/// The theme and the alert limits stay. The saved database is rebuilt, so that nothing erased is
+/// left in it. Says what was erased.
+pub fn delete_all(db: &mut Database) -> Result<String, String> {
+    db.write(|c| {
+        let e = |e: rusqlite::Error| e.to_string();
+        let count = |table: &str| -> Result<i64, String> {
+            c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .map_err(e)
+        };
+        let (accounts, transactions, files, orders) = (
+            count("accounts")?,
+            count("transactions")?,
+            count("imports")?,
+            count("orders")?,
+        );
+        let tables: Vec<String> = c
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('settings') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")
+            .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
+            .map_err(e)?;
+        for table in &tables {
+            c.execute(&format!("DELETE FROM {table}"), []).map_err(e)?;
+        }
+        c.execute(
+            &format!("DELETE FROM settings WHERE key NOT IN ({KEPT_SETTINGS})"),
+            [],
+        )
+        .map_err(e)?;
+        c.execute_batch("VACUUM").map_err(e)?;
+        let many = |n: i64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        Ok(format!(
+            "Deleted all data: {}, {}, {} and {}.",
+            many(accounts, "account"),
+            many(transactions, "transaction"),
+            many(files, "imported file"),
+            many(orders, "Walmart order")
+        ))
+    })
+}
+
 /// Deletes account ID with its transactions, card details and imported files.
 pub fn delete_account(db: &mut Database, id: &str) -> Result<String, String> {
     db.write(|c| {
@@ -488,7 +533,8 @@ pub fn delete_account(db: &mut Database, id: &str) -> Result<String, String> {
         c.execute("DELETE FROM settings WHERE key = 'pdf:' || ?1", [id])
             .map_err(e)?;
         c.execute(
-            "DELETE FROM settings WHERE key LIKE 'pdf\\_held:%' ESCAPE '\\' AND value = ?1",
+            "DELETE FROM settings WHERE (key LIKE 'pdf\\_held:%' ESCAPE '\\' OR key LIKE 'ofx\\_account:%' ESCAPE '\\') \
+             AND value = ?1",
             [id],
         )
         .map_err(e)?;
@@ -550,7 +596,7 @@ fn account_words(c: &Connection) -> Vec<(String, String)> {
 
 /// The account whose whole name is in CLUES (the file's name and the lines above its columns,
 /// such as "Checking Transactions Jan 01 - Dec 06"); the longest name when several are.
-fn named_in(c: &Connection, clues: &str) -> Option<String> {
+pub fn named_in(c: &Connection, clues: &str) -> Option<String> {
     let clues = words(clues);
     let mut found: Vec<(String, String)> = account_words(c)
         .into_iter()
@@ -592,12 +638,11 @@ pub fn statement(
         return pdf_statement(db, file, data, target, None);
     }
     let text = String::from_utf8_lossy(data);
+    if let Some((orders, items)) = crate::walmart::json(&text) {
+        return crate::walmart::import_json(db, file, &orders, &items).map(Outcome::Done);
+    }
     if text.trim_start().starts_with("OFXHEADER") || text.to_uppercase().contains("<OFX>") {
-        let name = match target {
-            Target::Named(n) | Target::New { name: n, .. } => Some(n.as_str()),
-            _ => None,
-        };
-        let (shown, added, total, check) = ofx::import(db, file, &text, name)?;
+        let (shown, added, total, check) = ofx::import(db, file, &text, target)?;
         return Ok(Outcome::Done(check.message(&format!(
             "{shown}: {added} new of {total} transactions in {file}"
         ))));
@@ -1146,7 +1191,7 @@ fn add_rows(
 }
 
 /// The id of the account girfan makes for NAME (on the Import page, or from an accounts file).
-fn account_id(name: &str) -> String {
+pub fn account_id(name: &str) -> String {
     format!("csv:{}", digest(&name.trim().to_lowercase(), 16))
 }
 
@@ -1388,6 +1433,81 @@ mod tests {
             statement(&mut db, "c.pdf", b"%PDF-1.7", &Target::Auto, None),
             Err(e) if e.contains("PDF")
         ));
+    }
+
+    #[test]
+    fn all_data_can_be_deleted() {
+        let t = TempDir::new();
+        let ctx = t.ctx("correct horse battery staple");
+        let mut db = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
+        let csv = "Date,Description,Amount\n11/02/2026,ERASED-MARKER COFFEE,-4.50\n";
+        statement(
+            &mut db,
+            "card.csv",
+            csv.as_bytes(),
+            &Target::New {
+                name: "Card".into(),
+                card: true,
+            },
+            Some(csv::Layout::guess(&csv::rows(csv)[0])),
+        )
+        .unwrap();
+        db.write(|c| {
+            c.execute_batch(
+                "INSERT INTO settings VALUES ('theme', 'plum'), ('big_charge', '700');
+                 INSERT INTO rules VALUES ('erased marker coffee', 'FOOD_AND_DRINK');
+                 INSERT INTO orders (order_id, date, total) VALUES ('1', '2026-11-02', 9.0);
+                 INSERT INTO order_items (item_key, order_id, name) VALUES ('i', '1', 'ERASED-MARKER TEA');
+                 INSERT INTO item_categories VALUES ('ERASED-MARKER TEA', 'Food');",
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            delete_all(&mut db),
+            Ok(
+                "Deleted all data: 1 account, 1 transaction, 1 imported file and 1 Walmart order."
+                    .into()
+            )
+        );
+        let tables: Vec<(String, i64)> = db
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'settings'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|t| {
+                let t = t.unwrap();
+                let n = db
+                    .conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+                    .unwrap();
+                (t, n)
+            })
+            .collect();
+        assert!(
+            tables.len() >= 9 && tables.iter().all(|(_, n)| *n == 0),
+            "{tables:?}"
+        );
+        let kept: Vec<String> = db
+            .conn
+            .prepare("SELECT key FROM settings ORDER BY key")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(kept, ["big_charge", "theme"]);
+        // nothing deleted is left in the database that is saved
+        let saved = db.conn.serialize("main").unwrap();
+        assert!(!saved.windows(13).any(|w| w == b"ERASED-MARKER"));
+        // and the saved file reads back empty
+        let again = Database::open(&ctx, &mut Secrets::load(&ctx).unwrap()).unwrap();
+        let n: i64 = again
+            .conn
+            .query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]

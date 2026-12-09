@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 mod accounts;
+mod api;
 mod files;
 mod html;
 mod overview;
@@ -35,7 +36,11 @@ use pages::*;
 use settings::*;
 use walmart::*;
 
-const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src data:; \
+                   form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+/// The pages' only script (see app.js).
+const APP_JS: &str = include_str!("app.js");
 
 type Page = Response<Cursor<Vec<u8>>>;
 
@@ -109,11 +114,13 @@ fn param<'a>(q: &'a [(String, String)], key: &str) -> &'a str {
 /// How often the inbox is read while the page is open to requests.
 const INBOX_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The largest upload: the files of one import together.
-const UPLOAD_LIMIT: usize = 30_000_000;
+/// The largest upload in one request. The Import page's script sends many files in parts of
+/// at most UPLOAD_PART; without it, the files of one import go together.
+const UPLOAD_LIMIT: usize = 300_000_000;
+const UPLOAD_PART: usize = 20_000_000;
 
 /// The parts of a multipart/form-data BODY: (field name, file name, content).
-fn multipart(ctype: &str, body: &[u8]) -> Vec<(String, Option<String>, Vec<u8>)> {
+fn multipart<'b>(ctype: &str, body: &'b [u8]) -> Vec<(String, Option<String>, &'b [u8])> {
     let Some(boundary) = ctype
         .split(';')
         .find_map(|p| p.trim().strip_prefix("boundary="))
@@ -121,18 +128,23 @@ fn multipart(ctype: &str, body: &[u8]) -> Vec<(String, Option<String>, Vec<u8>)>
         return vec![];
     };
     let delim = format!("\r\n--{}", boundary.trim_matches('"')).into_bytes();
-    let find = |hay: &[u8], from: usize| {
-        hay.get(from..)?
+    let find = |from: usize| {
+        body.get(from..)?
             .windows(delim.len())
             .position(|w| w == delim)
             .map(|i| i + from)
     };
-    let body = [b"\r\n".as_slice(), body].concat(); // the first boundary then looks like the others
     let mut out = vec![];
-    let Some(mut at) = find(&body, 0).map(|i| i + delim.len()) else {
+    // the first boundary starts the body, without the line break the others have
+    let first = if body.starts_with(&delim[2..]) {
+        Some(delim.len() - 2)
+    } else {
+        find(0).map(|i| i + delim.len())
+    };
+    let Some(mut at) = first else {
         return out;
     };
-    while let Some(next) = find(&body, at) {
+    while let Some(next) = find(at) {
         let part = &body[at..next];
         let part = part.strip_prefix(b"\r\n").unwrap_or(part);
         if let Some(end) = part.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -145,7 +157,7 @@ fn multipart(ctype: &str, body: &[u8]) -> Vec<(String, Option<String>, Vec<u8>)>
                 })
             };
             if let Some(name) = attr("name") {
-                out.push((name, attr("filename"), part[end + 4..].to_vec()));
+                out.push((name, attr("filename"), &part[end + 4..]));
             }
         }
         at = next + delim.len();
@@ -234,6 +246,10 @@ pub struct App<'a> {
     pub host: String,
     flash: String,
     pending: Vec<Pending>,
+    /// While the Import page's script sends files in parts: the last import before the first.
+    batch_since: i64,
+    /// The folder the browser extension's downloads are read from.
+    downloads: Option<PathBuf>,
     /// Lock was pressed: `girfan serve` forgets the data until the passphrase is typed again.
     locked: bool,
 }
@@ -254,6 +270,8 @@ impl<'a> App<'a> {
             host,
             flash: String::new(),
             pending: vec![],
+            batch_since: 0,
+            downloads: api::downloads(),
             locked: false,
         }
     }
@@ -285,7 +303,9 @@ impl<'a> App<'a> {
         }
     }
 
-    fn upload(&mut self, ctype: &str, body: &[u8]) {
+    /// Imports the files of an upload; BATCH (part, parts) when the Import page's script sends
+    /// them in parts, whose lines are then said together after the last.
+    fn upload(&mut self, ctype: &str, body: &[u8], batch: Option<(usize, usize)>) {
         let parts = multipart(ctype, body);
         let field = |k: &str| {
             parts
@@ -294,6 +314,7 @@ impl<'a> App<'a> {
                 .map(|(_, _, d)| String::from_utf8_lossy(d).into_owned())
                 .unwrap_or_default()
         };
+        let (first, last) = batch.map_or((true, true), |(i, n)| (i <= 1, i >= n));
         let target = match target(&field("account"), &field("new_name"), &field("new_type")) {
             Ok(t) => t,
             Err(e) => {
@@ -302,13 +323,19 @@ impl<'a> App<'a> {
             }
         };
         let mut log = vec![];
-        let since = import::last_import(&self.db.conn);
+        if first {
+            self.batch_since = import::last_import(&self.db.conn);
+        } else if !self.flash.is_empty() {
+            log.push(std::mem::take(&mut self.flash));
+        }
         for (name, file, data) in parts {
             if let Some(file) = file.filter(|f| name == "files" && !f.is_empty()) {
-                self.add(file, data, target.clone(), &mut log);
+                self.add(file, data.to_vec(), target.clone(), &mut log);
             }
         }
-        log.extend(self.gaps(since));
+        if last {
+            log.extend(self.gaps(self.batch_since));
+        }
         self.flash = log.join("\n");
     }
 
@@ -487,19 +514,27 @@ impl<'a> App<'a> {
         }
     }
 
-    fn after_import(&self) -> Page {
-        let next = if self.pending.is_empty() {
+    /// The page to show after an import: the setup of waiting files, if any.
+    fn next_page(&self) -> &'static str {
+        if self.pending.is_empty() {
             "/import"
         } else {
             "/import/setup"
-        };
-        reply(303, "text/plain", "", &[("Location", next)])
+        }
+    }
+
+    fn after_import(&self) -> Page {
+        reply(303, "text/plain", "", &[("Location", self.next_page())])
     }
 
     fn route(&mut self, req: &mut Request) -> Page {
         let (path, q) = split_url(req.url());
         if header(req, "Host") != Some(self.host.as_str()) {
             return reply(403, "text/plain", "forbidden", &[]);
+        }
+        // girfan's browser extension, which brings its pairing code instead of the cookie
+        if path.starts_with("/api/") {
+            return api::answer(self, req, &path);
         }
         // with `girfan serve`, a browser without the cookie is asked for the passphrase
         if LOCKABLE.with(Cell::get) && !self.cookie_ok(req) {
@@ -541,6 +576,27 @@ impl<'a> App<'a> {
                         self.flash =
                             read.join("\n") + if earlier.is_empty() { "" } else { "\n" } + &earlier;
                     }
+                }
+                if path == "/app.js" {
+                    return reply(200, "text/javascript; charset=utf-8", APP_JS, &[]);
+                }
+                if let Some(what) = path
+                    .strip_prefix("/walmart/")
+                    .and_then(|p| p.strip_suffix(".csv"))
+                    .filter(|w| ["orders", "items"].contains(w))
+                {
+                    return match walmart_csv(&self.db.conn, today, &q, what) {
+                        Ok(csv) => reply(
+                            200,
+                            "text/csv; charset=utf-8",
+                            csv,
+                            &[(
+                                "Content-Disposition",
+                                &format!("attachment; filename=\"girfan-walmart-{what}.csv\""),
+                            )],
+                        ),
+                        Err(e) => reply(500, "text/plain", e.to_string(), &[]),
+                    };
                 }
                 if path == "/tx.csv" {
                     return match transactions_csv(&self.db.conn, today, &q) {
@@ -617,7 +673,12 @@ impl<'a> App<'a> {
                             Err(e) => Err(e),
                         }
                     }
-                    "/settings" => settings_page(&self.db.conn, &std::mem::take(&mut self.flash)),
+                    "/settings" => settings_page(
+                        &self.db.conn,
+                        &self.host,
+                        self.downloads.as_deref(),
+                        &std::mem::take(&mut self.flash),
+                    ),
                     "/import" => import_page(
                         &self.db.conn,
                         &self.ctx.dir.join("inbox"),
@@ -663,8 +724,16 @@ impl<'a> App<'a> {
                 let _ = req.as_reader().take(limit as u64).read_to_end(&mut body);
                 match path.as_str() {
                     "/import" => {
-                        self.upload(&ctype, &body);
-                        self.after_import()
+                        // "2/5": the second of five parts the Import page's script sends
+                        let batch = header(req, "X-Girfan-Batch").and_then(|b| {
+                            let (i, n) = b.split_once('/')?;
+                            Some((i.trim().parse().ok()?, n.trim().parse().ok()?))
+                        });
+                        self.upload(&ctype, &body, batch);
+                        match batch {
+                            Some(_) => reply(200, "text/plain", self.next_page(), &[]),
+                            None => self.after_import(),
+                        }
                     }
                     "/lock" => {
                         self.locked = true;
@@ -687,6 +756,18 @@ impl<'a> App<'a> {
                         self.flash = self.save_item_category(name, param(&f, "category"));
                         let back = format!("/walmart/item?name={}", encode(name));
                         reply(303, "text/plain", "", &[("Location", &back)])
+                    }
+                    "/settings/extension" => {
+                        self.flash = api::new_code(self.db);
+                        reply(303, "text/plain", "", &[("Location", "/settings")])
+                    }
+                    "/settings/erase" => {
+                        let (_, f) = split_url(&format!("?{}", String::from_utf8_lossy(&body)));
+                        self.flash = erase(self.db, &f);
+                        if param(&f, "confirm") == "DELETE" {
+                            self.pending.clear();
+                        }
+                        reply(303, "text/plain", "", &[("Location", "/settings")])
                     }
                     "/settings" | "/settings/accounts" | "/settings/theme" => {
                         let (_, f) = split_url(&format!("?{}", String::from_utf8_lossy(&body)));
@@ -766,6 +847,15 @@ fn run_locked(server: &Server, dir: &Path, host: &str) {
     LOCKABLE.with(|l| l.set(true));
     loop {
         let Ok(mut req) = server.recv() else { return };
+        if req.url().starts_with("/api/") {
+            let _ = req.respond(reply(
+                423,
+                "text/plain",
+                "girfan is locked: type your passphrase on its page first.",
+                &[],
+            ));
+            continue;
+        }
         let (ctx, mut secrets) = match unlock(&mut req, dir, host) {
             Ok(unlocked) => unlocked,
             Err(page) => {
@@ -1281,6 +1371,146 @@ mod tests {
     }
 
     #[test]
+    fn files_sent_in_parts_and_the_script() {
+        let t = TempDir::new();
+        let ctx = t.ctx("correct horse battery staple");
+        let mut secrets = Secrets::load(&ctx).unwrap();
+        let mut db = Database::open(&ctx, &mut secrets).unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap().to_string();
+        let token = "test-token-0123456789".to_string();
+        let head = format!(
+            "HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nOrigin: http://{addr}\r\nCookie: girfan={token}\r\n"
+        );
+        let b = "XyZ";
+        let part = |i: usize, n: usize, file: &str, line: &str| {
+            let body = format!(
+                "--{b}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{file}\"\r\n\r\n\
+                 Transaction Date,Clearing Date,Description,Merchant,Category,Type,Amount (USD),Purchased By\n{line}\n\
+                 \r\n--{b}\r\nContent-Disposition: form-data; \
+                 name=\"account\"\r\n\r\n\r\n--{b}--\r\n"
+            );
+            format!(
+                "POST /import {head}X-Girfan-Batch: {i}/{n}\r\nContent-Type: multipart/form-data; boundary={b}\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let requests = [
+            part(
+                1,
+                2,
+                "one.csv",
+                "11/02/2026,11/03/2026,COFFEE,Coffee,Restaurants,Purchase,4.50,Someone",
+            ),
+            part(
+                2,
+                2,
+                "two.csv",
+                "11/04/2026,11/05/2026,BOOKS,Books,Shopping,Purchase,20.00,Someone",
+            ),
+            format!("GET /import {head}\r\n"),
+            format!("GET /app.js {head}\r\n"),
+        ];
+        let answers: Vec<String> = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut app = App::new(&ctx, &mut db, addr.clone(), token.clone());
+                for _ in 0..requests.len() {
+                    app.handle(server.recv().unwrap());
+                }
+            });
+            requests.iter().map(|r| send(&addr, r)).collect()
+        });
+        assert!(
+            answers[0].starts_with("HTTP/1.1 200") && answers[0].ends_with("\r\n\r\n/import"),
+            "{}",
+            answers[0]
+        );
+        assert!(answers[1].ends_with("/import"));
+        // the lines of both parts are said together
+        assert!(
+            answers[2].contains("1 new of 1 transactions in one.csv")
+                && answers[2].contains("1 new of 1 transactions in two.csv"),
+            "{}",
+            answers[2]
+        );
+        assert!(
+            answers[2].contains("script-src 'self'")
+                && answers[2].contains("<script src=/app.js defer>")
+        );
+        assert!(answers[3].contains("text/javascript") && answers[3].contains("data-autosave"));
+    }
+
+    #[test]
+    fn the_extension_sends_downloads_with_its_code() {
+        let t = TempDir::new();
+        let ctx = t.ctx("correct horse battery staple");
+        let mut secrets = Secrets::load(&ctx).unwrap();
+        let mut db = Database::open(&ctx, &mut secrets).unwrap();
+        let folder = t.0.join("downloads");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("card-export.csv"),
+            "Transaction Date,Clearing Date,Description,Merchant,Category,Type,Amount (USD),Purchased By\n\
+             12/01/2026,12/02/2026,EXAMPLE BOOKS,Example Books,Shopping,Purchase,12.34,Someone\n",
+        )
+        .unwrap();
+        std::fs::write(t.0.join("outside.csv"), "Date,Amount\n").unwrap();
+        db.write(|c| {
+            c.execute(
+                "INSERT INTO settings VALUES ('extension_code', 'right-code')",
+                [],
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap().to_string();
+        let ask = |method: &str, path: &str, code: &str, body: &str| {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nOrigin: chrome-extension://x\r\n\
+                 Authorization: Bearer {code}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let requests = [
+            ask("POST", "/api/download", "wrong-code", "card-export.csv"),
+            ask("POST", "/api/download", "right-code", "../outside.csv"),
+            ask("POST", "/api/download", "right-code", "notes.txt"),
+            ask("POST", "/api/download", "right-code", "missing.csv"),
+            ask("POST", "/api/download", "right-code", "card-export.csv"),
+            ask("GET", "/api/status", "right-code", ""),
+        ];
+        let answers: Vec<String> = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut app = App::new(&ctx, &mut db, addr.clone(), "token".into());
+                app.downloads = Some(folder.clone());
+                for _ in 0..requests.len() {
+                    app.handle(server.recv().unwrap());
+                }
+            });
+            requests.iter().map(|r| send(&addr, r)).collect()
+        });
+        let status = |i: usize| answers[i].split_whitespace().nth(1).unwrap().to_string();
+        assert_eq!(
+            (1..5).map(status).collect::<Vec<_>>(),
+            ["400", "400", "404", "200"]
+        );
+        assert_eq!(status(0), "403");
+        assert!(
+            answers[4].ends_with("Apple Card: 1 new of 1 transactions in card-export.csv"),
+            "{}",
+            answers[4]
+        );
+        assert!(
+            answers[5].contains(r#""name":"Apple Card""#)
+                && answers[5].contains(r#""newest":"2026-12-01""#),
+            "{}",
+            answers[5]
+        );
+    }
+
+    #[test]
     fn multipart_parts() {
         let body = b"--b\r\nContent-Disposition: form-data; name=\"files\"; filename=\"a.csv\"\r\n\r\nx,y\r\n\r\n--b\r\n\
                      Content-Disposition: form-data; name=\"account\"\r\n\r\nnew\r\n--b--\r\n";
@@ -1288,11 +1518,14 @@ mod tests {
         assert_eq!(
             parts,
             vec![
-                ("files".into(), Some("a.csv".into()), b"x,y\r\n".to_vec()),
-                ("account".into(), None, b"new".to_vec())
+                ("files".into(), Some("a.csv".into()), b"x,y\r\n".as_slice()),
+                ("account".into(), None, b"new".as_slice())
             ]
         );
         assert!(multipart("multipart/form-data", body).is_empty());
+        // a body that a line break comes before reads the same
+        let after = [b"\r\n".as_slice(), body].concat();
+        assert_eq!(multipart("multipart/form-data; boundary=b", &after), parts);
     }
 
     #[test]

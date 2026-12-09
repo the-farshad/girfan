@@ -1302,6 +1302,118 @@ pub struct Purchase {
     pub category: Option<String>,
 }
 
+/// What stands out among the Walmart orders since a date.
+#[derive(Debug, Default, PartialEq)]
+pub struct Facts {
+    pub orders: i64,
+    /// What an order cost, on average, and how many things it held.
+    pub average: f64,
+    pub items_each: f64,
+    /// The biggest order: its id, date and total.
+    pub biggest: Option<(String, String, f64)>,
+    /// The day of the week with the most orders (0 is Sunday), and how many.
+    pub busiest: Option<(u32, i64)>,
+    /// The item bought in the most orders, and in how many.
+    pub most: Option<(String, i64)>,
+}
+
+/// What stands out among the Walmart orders since SINCE.
+pub fn walmart_facts(c: &Connection, since: &str) -> R<Facts> {
+    let (orders, average): (i64, f64) = c.query_row(
+        "SELECT COUNT(*), COALESCE(AVG(total), 0) FROM orders WHERE date >= ?1 AND COALESCE(total, 0) > 0",
+        [since],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let items_each: f64 = c.query_row(
+        &format!(
+            "SELECT COALESCE(AVG(n), 0) FROM (SELECT COUNT(*) AS n FROM order_items WHERE date >= ?1 AND {KEPT} \
+             GROUP BY order_id)"
+        ),
+        [since],
+        |r| r.get(0),
+    )?;
+    let biggest = c
+        .query_row(
+            "SELECT order_id, date, total FROM orders WHERE date >= ?1 AND total IS NOT NULL ORDER BY total DESC LIMIT 1",
+            [since],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let busiest = c
+        .query_row(
+            "SELECT CAST(strftime('%w', date) AS INTEGER), COUNT(*) FROM orders WHERE date >= ?1 \
+             GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 1",
+            [since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let most = c
+        .query_row(
+            &format!(
+                "SELECT name, COUNT(DISTINCT order_id) FROM order_items WHERE date >= ?1 AND {KEPT} \
+                 AND name IS NOT NULL GROUP BY name ORDER BY 2 DESC, name LIMIT 1"
+            ),
+            [since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    Ok(Facts {
+        orders,
+        average,
+        items_each,
+        biggest,
+        busiest,
+        most,
+    })
+}
+
+/// Walmart items not had as ordered, besides those not KEPT (canceled, returned, refunded):
+/// unavailable or substituted ones.
+const MISSED_TOO: &str = "status LIKE '%unavailable%' OR status LIKE '%substitut%' OR status LIKE '%out of stock%' \
+                          OR status LIKE '%not fulfilled%'";
+
+/// An item not had as ordered.
+pub struct Missed {
+    pub date: String,
+    pub order: String,
+    pub name: String,
+    pub status: String,
+    pub price: f64,
+}
+
+/// The Walmart items since SINCE not had as ordered: (status, items, what they cost) for each
+/// status, most first, and the latest LIMIT of them.
+#[allow(clippy::type_complexity)]
+pub fn walmart_missed(
+    c: &Connection,
+    since: &str,
+    limit: usize,
+) -> R<(Vec<(String, i64, f64)>, Vec<Missed>)> {
+    let by: Vec<(String, i64, f64)> = c
+        .prepare(&format!(
+            "SELECT COALESCE(NULLIF(status, ''), 'Unknown'), COUNT(*), COALESCE(SUM(price), 0) FROM order_items \
+             WHERE date >= ?1 AND (NOT ({KEPT}) OR {MISSED_TOO}) GROUP BY 1 ORDER BY 2 DESC, 1"
+        ))?
+        .query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<R<_>>()?;
+    let latest = c
+        .prepare(&format!(
+            "SELECT date, order_id, COALESCE(name, ''), COALESCE(status, ''), COALESCE(price, 0) FROM order_items \
+             WHERE date >= ?1 AND (NOT ({KEPT}) OR {MISSED_TOO}) ORDER BY date DESC, order_id DESC LIMIT {limit}"
+        ))?
+        .query_map([since], |r| {
+            Ok(Missed {
+                date: r.get(0)?,
+                order: r.get(1)?,
+                name: r.get(2)?,
+                status: r.get(3)?,
+                price: r.get(4)?,
+            })
+        })?
+        .collect::<R<_>>()?;
+    Ok((by, latest))
+}
+
 /// Each time the item NAME was bought (and not canceled or returned), the first first.
 pub fn walmart_purchases(c: &Connection, name: &str) -> R<Vec<Purchase>> {
     let mut st = c.prepare(&format!(
@@ -1470,9 +1582,11 @@ pub fn walmart_order_paid(c: &Connection, date: &str, amount: f64) -> R<Option<S
 /// The amounts an order of TOTAL was paid in: those of its payment SPLIT ("Visa ending in
 /// 1234: $20.00 || Gift card ending in 5678: $5.00") when it was paid in parts, else its total.
 pub fn order_parts(total: f64, split: Option<&str>) -> Vec<f64> {
+    // the parts are apart by "||" in older exports, by ";" in newer ones
     let parts: Vec<f64> = split
         .unwrap_or("")
-        .split("||")
+        .split(';')
+        .flat_map(|p| p.split("||"))
         .filter_map(|p| crate::csv::parse_amount(p.rsplit_once(':')?.1.trim()))
         .collect();
     if parts.len() >= 2 { parts } else { vec![total] }

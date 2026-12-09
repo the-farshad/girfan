@@ -146,7 +146,15 @@ pub fn dashboard(c: &Connection, today: NaiveDate, flash: &str) -> rusqlite::Res
         .into_iter()
         .filter(|r| r.active)
         .collect();
-    let mut head = String::from("<div class=figs>");
+    let newest: Option<String> =
+        c.query_row("SELECT MAX(date) FROM transactions", [], |r| r.get(0))?;
+    let mut head = format!(
+        "<h1>Overview</h1><p class=lead>{}{}</p><div class=figs>",
+        today.format("%A, %B %-d"),
+        newest
+            .map(|d| format!(". The newest transaction is from {}.", day(&d, today)))
+            .unwrap_or_else(|| ".".into())
+    );
     // statement files often carry no balance: no net worth then, rather than a wrong one
     if accounts.iter().any(|a| a.current.is_some()) {
         head += &format!(

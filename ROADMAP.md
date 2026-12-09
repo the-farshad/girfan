@@ -110,3 +110,23 @@ and dark mode, on a wide screen and a phone.
       answers the Import page's questions as you would, with a new account, so it shows how
       many files would need you; for a statement whose lines do not add up, it names the
       lines with an amount the size of the gap.
+
+## 10. Walmart Invoice Exporter, the browser extension, and a new look
+
+- [x] Walmart Invoice Exporter's exports: its Excel workbook (Qty and Status columns), Quick
+      Export and JSON, besides its CSV files; payments in parts apart by ";" as well as "||".
+- [x] Walmart: what stands out (average and biggest order, busiest day, most bought), the
+      items not had as ordered, CSV downloads of orders and items, and printable receipts.
+- [x] An OFX, QFX or QBO file goes to the account chosen for it, or to the one named after
+      its card, instead of always to an account of its own.
+- [x] Delete all data from Settings, with nothing erased left in the saved file.
+- [x] Choices saved as they are made, filters shown as they change, and many files imported
+      in parts with progress, by one small script served by girfan.
+- [x] A browser extension that sends the statements downloaded from your bank's sites to
+      girfan, with a pairing code.
+- [x] A new look: an indigo denim menu with a stitched edge, serif headings, the figures in
+      one strip, fewer boxes, a tab bar on phones, and an indigo-led chart palette checked
+      for color vision.
+- [ ] Business expenses: mark an order's items as business purchases, and download them.
+- [ ] Reconciliation: for one card, each Walmart charge with its order, and the ones
+      without.
